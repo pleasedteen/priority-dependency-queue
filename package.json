@@ -1,0 +1,27 @@
+{
+  "name": "map-publish-dispatch",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "地图发布派工服务：SQLite 持久化、多进程竞争领取、紧急优先级沿依赖链传播、调级/撤回、回执到期与故障恢复",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "start": "tsx src/server.ts",
+    "worker": "tsx src/worker.ts",
+    "verify": "tsx scripts/verify.ts",
+    "test": "tsx scripts/verify.ts",
+    "sample": "tsx scripts/sample.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.10.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
