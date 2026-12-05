@@ -37,3 +37,14 @@ export function toIso(epochMs: number | null | undefined): string | null {
   if (epochMs === null || epochMs === undefined) return null;
   return new Date(epochMs).toISOString();
 }
+
+const ARTIFACT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const MAX_ARTIFACTS_PER_JOB = 32;
+
+/** 校验产物名：允许字母数字、点、下划线、连字符，1..128，禁止路径分隔符。 */
+export function normalizeArtifactName(value: unknown): string {
+  if (typeof value !== 'string' || !ARTIFACT_NAME_PATTERN.test(value)) {
+    throw new Error(`产物名只能包含字母、数字、.、_、-，长度 1..128，收到: ${String(value)}`);
+  }
+  return value;
+}

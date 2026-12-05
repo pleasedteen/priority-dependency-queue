@@ -1,7 +1,8 @@
 import type { Db } from './db.js';
 import type { Config } from './config.js';
+import type { ArtifactStore, TransferRecord } from './artifacts.js';
 import { conflict, notFound, badRequest } from './errors.js';
-import { newId, normalizeClientId, nowMs, requireString, toIso } from './util.js';
+import { newId, normalizeClientId, nowMs, requireString, toIso, normalizeArtifactName, MAX_ARTIFACTS_PER_JOB } from './util.js';
 
 export type Priority = 'normal' | 'urgent';
 export type JobStatus = 'pending' | 'done';
@@ -36,10 +37,36 @@ interface ClaimRow {
   expires_at: number;
   completed_at: number | null;
 }
+interface ArtifactRow {
+  id: string;
+  job_id: string;
+  claim_id: string;
+  name: string;
+  size_bytes: number;
+  sha256: string;
+  content_key: string;
+  created_at: number;
+}
 interface JobRef {
   id: string;
   title: string;
   status: JobStatus;
+}
+
+/** 作业登记时声明的产物规格。 */
+export interface ArtifactSpecDto {
+  name: string;
+}
+
+/** 已上传确认的产物实例（绑定某次执行/回执）。 */
+export interface ArtifactDto {
+  artifactId: string;
+  jobId: string;
+  claimId: string;
+  name: string;
+  sizeBytes: number;
+  sha256: string;
+  createdAt: string;
 }
 
 export interface JobDto extends JobRef {
@@ -55,6 +82,10 @@ export interface JobDto extends JobRef {
   ready: boolean;
   demandRequestCount: number;
   activeClaim: ClaimDto | null;
+  /** 作业登记时声明的产物规格（空数组表示无产物作业，行为与旧版完全一致）。 */
+  artifactSpecs: ArtifactSpecDto[];
+  /** 该作业获准完成的那次执行所交的产物（未完成时为空数组）。 */
+  artifacts: ArtifactDto[];
 }
 
 export interface ChainNode extends JobRef {
@@ -88,6 +119,10 @@ export interface ClaimDto {
   jobTitle?: string;
   /** 该作业当前派工优先级（领取时刻的优先级以服务端日志/请求响应为准）。 */
   priority?: Priority;
+  /** 作业声明的产物规格（需要交齐的文件清单）。 */
+  artifactSpecs: ArtifactSpecDto[];
+  /** 本次执行已经上传成功的产物。 */
+  artifacts: ArtifactDto[];
 }
 
 export interface StatsDto {
@@ -132,10 +167,36 @@ function parsePriority(value: unknown): Priority {
  * 配合 claims 上的部分唯一索引，保证同一作业最多一个有效领取。
  */
 export class DispatchService {
-  constructor(private readonly db: Db, private readonly config: Config) {}
+  constructor(
+    private readonly db: Db,
+    private readonly config: Config,
+    private readonly store?: ArtifactStore,
+  ) {}
 
   private tx<T>(fn: () => T): T {
     return this.db.transaction(fn)();
+  }
+
+  /** 解析并去重登记请求里的 artifacts 规格；无字段或空数组表示无产物作业。 */
+  private parseArtifactSpecs(input: Record<string, unknown>): string[] {
+    const raw = input.artifacts;
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw)) throw badRequest('字段 artifacts 必须是产物规格数组');
+    if (raw.length > MAX_ARTIFACTS_PER_JOB) {
+      throw badRequest(`单个作业最多声明 ${MAX_ARTIFACTS_PER_JOB} 个产物`);
+    }
+    const names: string[] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+      // 兼容字符串简写与 {name} 对象两种写法。
+      const candidate =
+        typeof item === 'string' ? item : (item as Record<string, unknown> | null)?.name;
+      const name = normalizeArtifactName(candidate);
+      if (seen.has(name)) throw badRequest(`产物名重复: ${name}`);
+      seen.add(name);
+      names.push(name);
+    }
+    return names;
   }
 
   // ---------------------------------------------------------------- 基础查询
@@ -196,10 +257,13 @@ export class DispatchService {
    * 2. 兜底把目标已完成的 active 请求置为 done；
    * 3. 从 jobs/job_deps/demand/claims 全量重建 dispatch 物化队列。
    * 2 万行级别的重建只在启动时发生，不属于三个被测量的热操作。
+   * 启动对账产生的孤儿产物文件在事务提交后由调用方（server 入口）清理。
    */
-  reconcile(): { expiredClaims: number; dispatchRows: number } {
-    return this.tx(() => {
-      const expiredClaims = this.expireDueClaims(nowMs()).length;
+  reconcile(): { expiredClaims: number; dispatchRows: number; orphanContentKeys: string[] } {
+    const orphanContentKeys: string[] = [];
+    const result = this.tx(() => {
+      const due = this.expireDueClaims(nowMs());
+      for (const d of due) orphanContentKeys.push(...d.contentKeys);
       this.db
         .prepare(
           `UPDATE requests SET status='done', updated_at=?
@@ -238,13 +302,22 @@ export class DispatchService {
         )
         .run();
       const row = this.db.prepare('SELECT COUNT(*) AS n FROM dispatch').get() as { n: number };
-      return { expiredClaims, dispatchRows: row.n };
+      return { expiredClaims: due.length, dispatchRows: row.n };
     });
+    return { ...result, orphanContentKeys: this.distinctReferencedFilter(orphanContentKeys) };
   }
 
-  /** 后台定时清扫：到期回执立即失效并释放队列占用标记。 */
+  /** 后台定时清扫：到期回执立即失效、释放队列占用并清理其未确认产物。 */
   sweepExpired(): number {
-    return this.tx(() => this.expireDueClaims(nowMs()).length);
+    let contentKeys: string[] = [];
+    const n = this.tx(() => {
+      const due = this.expireDueClaims(nowMs());
+      contentKeys = this.distinctReferencedFilter(due.flatMap((d) => d.contentKeys));
+      return due.length;
+    });
+    // 文件删除在事务提交之后：即使删除失败，数据库已一致，对象文件也不再被任何行引用。
+    void this.unlinkContentKeys(contentKeys);
+    return n;
   }
 
   // ---------------------------------------------------------------- 作业登记
@@ -272,6 +345,7 @@ export class DispatchService {
     const title = requireString(input.title, 'title', 200);
     const id = normalizeClientId(input.jobId) ?? newId('job');
     const dependencies = uniqueStrings(input.dependencies, 'dependencies');
+    const artifactNames = this.parseArtifactSpecs(input);
 
     if (this.db.prepare('SELECT 1 FROM jobs WHERE id=?').get(id)) {
       throw conflict('job_exists', `作业 ${id} 已登记，请勿重复提交`);
@@ -292,6 +366,8 @@ export class DispatchService {
       .run(id, seqRow.next_seq, title, 'pending', ts);
     const insDep = this.db.prepare('INSERT INTO job_deps(job_id, dep_id) VALUES (?, ?)');
     for (const depId of dependencies) insDep.run(id, depId);
+    const insSpec = this.db.prepare('INSERT INTO job_artifact_specs(job_id, name, seq) VALUES (?, ?, ?)');
+    artifactNames.forEach((name, i) => insSpec.run(id, name, i));
     return this.db.prepare('SELECT * FROM jobs WHERE id=?').get(id) as JobRow;
   }
 
@@ -435,9 +511,11 @@ export class DispatchService {
       ttlMs = Math.min(Math.max(Math.floor(n), 500), 60 * 60 * 1000);
     }
 
-    return this.tx(() => {
+    let orphanKeys: string[] = [];
+    const result = this.tx(() => {
       const now = nowMs();
-      this.expireDueClaims(now);
+      const due = this.expireDueClaims(now);
+      orphanKeys = this.distinctReferencedFilter(due.flatMap((d) => d.contentKeys));
 
       // 索引化选择：先在 (ready=1, claimed=0, pri=1) 上按 seq 取第一条，
       // 没有可领紧急作业再取普通作业。LIMIT 1 + 索引顺序，绝不遍历两万条噪声。
@@ -467,6 +545,9 @@ export class DispatchService {
       this.db.prepare('UPDATE dispatch SET claimed=1 WHERE job_id=?').run(jobId);
       return this.claimDto(claimId);
     });
+    // 事务提交后清理过期回执遗留的对象文件（失败不影响领取结果）。
+    void this.unlinkContentKeys(orphanKeys);
+    return result;
   }
 
   completeClaim(claimId: string, rawWorkerId?: unknown): ClaimDto {
@@ -495,6 +576,15 @@ export class DispatchService {
 
     return this.tx(() => {
       const claim = this.db.prepare('SELECT * FROM claims WHERE id=?').get(claimId) as ClaimRow;
+      // 文件交接闸门：声明有产物的作业必须交齐全部声明文件（且每个文件由本回执上传确认）。
+      const missing = this.missingArtifactSpecs(claim.job_id, claimId);
+      if (missing.length > 0) {
+        throw conflict(
+          'artifacts_incomplete',
+          `作业 ${claim.job_id} 声明的产物尚未交齐，不能确认完成；缺少: ${missing.join(', ')}`,
+          { jobId: claim.job_id, claimId, missing },
+        );
+      }
       this.db
         .prepare("UPDATE claims SET status='done', completed_at=? WHERE id=?")
         .run(now, claimId);
@@ -531,6 +621,193 @@ export class DispatchService {
       }
       return this.claimDto(claimId);
     });
+  }
+
+  // ---------------------------------------------------------------- 产物交接
+
+  /** 返回该回执名下还缺哪些声明产物（空数组=已交齐）。调用方须在事务中。 */
+  private missingArtifactSpecs(jobId: string, claimId: string): string[] {
+    const specs = this.db
+      .prepare('SELECT name FROM job_artifact_specs WHERE job_id=? ORDER BY seq ASC')
+      .all(jobId) as { name: string }[];
+    if (specs.length === 0) return [];
+    const have = new Set(
+      (this.db.prepare('SELECT name FROM artifacts WHERE claim_id=?').all(claimId) as { name: string }[]).map(
+        (r) => r.name,
+      ),
+    );
+    return specs.filter((s) => !have.has(s.name)).map((s) => s.name);
+  }
+
+  private getSpecs(jobId: string): ArtifactSpecDto[] {
+    return (
+      this.db
+        .prepare('SELECT name FROM job_artifact_specs WHERE job_id=? ORDER BY seq ASC')
+        .all(jobId) as { name: string }[]
+    ).map((r) => ({ name: r.name }));
+  }
+
+  /**
+   * 上传前置校验（在开始吸入请求流之前）：
+   * 回执必须存在、属于该作业、当前 active 且未过原期限；产物名必须是作业声明过的。
+   * 返回作业与回执信息供 HTTP 层落盘使用。
+   */
+  beginArtifactUpload(claimId: string, jobId: string, name: string): { jobId: string; maxBytes: number } {
+    return this.tx(() => {
+      const claim = this.db.prepare('SELECT * FROM claims WHERE id=?').get(claimId) as ClaimRow | undefined;
+      if (!claim) throw notFound('claim', claimId);
+      if (claim.job_id !== jobId) {
+        throw badRequest(`回执 ${claimId} 不属于作业 ${jobId}`);
+      }
+      if (claim.status !== 'active' || claim.expires_at <= nowMs()) {
+        // 旧回执的迟到上传一律拒绝，且不能改动接手结果。
+        throw conflict('claim_expired', `回执 ${claimId} 已失效，不能再上传产物`, {
+          claimId,
+          jobId,
+          expiresAt: toIso(claim.expires_at),
+          serverTime: new Date(nowMs()).toISOString(),
+        });
+      }
+      const spec = this.db
+        .prepare('SELECT 1 FROM job_artifact_specs WHERE job_id=? AND name=?')
+        .get(jobId, name);
+      if (!spec) {
+        throw badRequest(`作业 ${jobId} 未声明产物 ${name}；只允许上传登记时声明的产物名`);
+      }
+      return { jobId, maxBytes: this.config.maxArtifactBytes };
+    });
+  }
+
+  /**
+   * 流式上传完成后在单个事务内登记产物（upsert 覆盖同名旧上传）。
+   * 被覆盖的旧内容键若不再被任何行引用，随返回值交给 HTTP 层在提交后删文件。
+   */
+  commitArtifactUpload(input: {
+    claimId: string;
+    jobId: string;
+    name: string;
+    sizeBytes: number;
+    sha256: string;
+    contentKey: string;
+  }): { artifact: ArtifactDto; replacedContentKeys: string[] } {
+    return this.tx(() => {
+      // 落盘期间回执可能恰好到期/被接手：提交前再权威判定一次，拒绝写入。
+      const claim = this.db.prepare('SELECT * FROM claims WHERE id=?').get(input.claimId) as ClaimRow | undefined;
+      if (!claim) throw notFound('claim', input.claimId);
+      if (claim.status !== 'active' || claim.expires_at <= nowMs()) {
+        throw conflict('claim_expired', `回执 ${input.claimId} 已失效，上传结果不予登记`, {
+          claimId: input.claimId,
+          jobId: input.jobId,
+        });
+      }
+      const existing = this.db
+        .prepare('SELECT id, content_key FROM artifacts WHERE claim_id=? AND name=?')
+        .get(input.claimId, input.name) as { id: string; content_key: string } | undefined;
+
+      const ts = nowMs();
+      let artifactId: string;
+      if (existing) {
+        artifactId = existing.id;
+        this.db
+          .prepare(
+            `UPDATE artifacts SET size_bytes=?, sha256=?, content_key=?, job_id=?, created_at=? WHERE id=?`,
+          )
+          .run(input.sizeBytes, input.sha256, input.contentKey, input.jobId, ts, artifactId);
+      } else {
+        artifactId = newId('art');
+        this.db
+          .prepare(
+            `INSERT INTO artifacts(id, job_id, claim_id, name, size_bytes, sha256, content_key, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            artifactId,
+            input.jobId,
+            input.claimId,
+            input.name,
+            input.sizeBytes,
+            input.sha256,
+            input.contentKey,
+            ts,
+          );
+      }
+      const replacedContentKeys = existing ? this.distinctReferencedFilter([existing.content_key]) : [];
+      return { artifact: this.artifactDto(artifactId), replacedContentKeys };
+    });
+  }
+
+  /** 某次回执（执行）名下已交的产物。 */
+  listClaimArtifacts(claimId: string): { claim: ClaimDto; artifacts: ArtifactDto[] } {
+    const claim = this.db.prepare('SELECT 1 FROM claims WHERE id=?').get(claimId);
+    if (!claim) throw notFound('claim', claimId);
+    const rows = this.db
+      .prepare('SELECT id FROM artifacts WHERE claim_id=? ORDER BY name ASC')
+      .all(claimId) as { id: string }[];
+    return { claim: this.claimDto(claimId), artifacts: rows.map((r) => this.artifactDto(r.id)) };
+  }
+
+  /**
+   * 后继 worker 读取某作业“获准完成的那次执行”所交的文件：
+   * 只暴露 status='done' 的回执名下产物（active/expired 的半成品永不外露）。
+   */
+  listJobArtifacts(jobId: string): { job: JobDto; artifacts: ArtifactDto[] } {
+    const job = this.db.prepare('SELECT id FROM jobs WHERE id=?').get(jobId);
+    if (!job) throw notFound('job', jobId);
+    const rows = this.db
+      .prepare(
+        `SELECT a.id FROM artifacts a
+         JOIN claims c ON c.id = a.claim_id
+         WHERE a.job_id=? AND c.status='done'
+         ORDER BY a.name ASC`,
+      )
+      .all(jobId) as { id: string }[];
+    return { job: this.jobDto(jobId), artifacts: rows.map((r) => this.artifactDto(r.id)) };
+  }
+
+  /** 下载定位（作业维度）：仅当产物属于该作业已完成执行时才放行。 */
+  getJobArtifactForDownload(jobId: string, name: string): ArtifactRow {
+    const row = this.db
+      .prepare(
+        `SELECT a.* FROM artifacts a
+         JOIN claims c ON c.id = a.claim_id
+         WHERE a.job_id=? AND a.name=? AND c.status='done'`,
+      )
+      .get(jobId, name) as ArtifactRow | undefined;
+    if (!row) throw notFound('artifact', `${jobId}/${name}`);
+    return row;
+  }
+
+  /** 下载定位（回执维度）：回执必须 done，active 执行的在途文件不可下载。 */
+  getClaimArtifactForDownload(claimId: string, name: string): ArtifactRow {
+    const claim = this.db.prepare('SELECT status FROM claims WHERE id=?').get(claimId) as
+      | { status: ClaimStatus }
+      | undefined;
+    if (!claim) throw notFound('claim', claimId);
+    if (claim.status !== 'done') {
+      throw conflict('claim_not_done', `回执 ${claimId} 尚未获准完成，其在途产物不可下载`, { claimId, status: claim.status });
+    }
+    const row = this.db
+      .prepare('SELECT * FROM artifacts WHERE claim_id=? AND name=?')
+      .get(claimId, name) as ArtifactRow | undefined;
+    if (!row) throw notFound('artifact', `${claimId}/${name}`);
+    return row;
+  }
+
+  transferMonitor(): TransferRecord[] {
+    return this.store?.monitor.recent(100) ?? [];
+  }
+
+  private artifactDto(id: string): ArtifactDto {
+    const a = this.db.prepare('SELECT * FROM artifacts WHERE id=?').get(id) as ArtifactRow;
+    return {
+      artifactId: a.id,
+      jobId: a.job_id,
+      claimId: a.claim_id,
+      name: a.name,
+      sizeBytes: a.size_bytes,
+      sha256: a.sha256,
+      createdAt: toIso(a.created_at) ?? new Date(a.created_at).toISOString(),
+    };
   }
 
   // ---------------------------------------------------------------- 查询
@@ -662,14 +939,26 @@ export class DispatchService {
       .run(...ids);
   }
 
-  /** 把所有已到期的 active 回执置 expired，并释放对应队列占用。调用方须在事务中。 */
-  private expireDueClaims(now: number): string[] {
+  /**
+   * 把所有已到期的 active 回执置 expired，并释放对应队列占用、删除该回执已上传的产物行。
+   * 调用方须在事务中。返回每个过期回执的作业与待删内容键（事务提交后再删文件）。
+   */
+  private expireDueClaims(now: number): { id: string; jobId: string; contentKeys: string[] }[] {
     const due = this.db
       .prepare("SELECT id, job_id FROM claims WHERE status='active' AND expires_at <= ?")
       .all(now) as { id: string; job_id: string }[];
     if (due.length === 0) return [];
     const mark = this.db.prepare("UPDATE claims SET status='expired' WHERE id=? AND status='active'");
-    for (const c of due) mark.run(c.id);
+    const result: { id: string; jobId: string; contentKeys: string[] }[] = [];
+    for (const c of due) {
+      mark.run(c.id);
+      // 旧回执的迟到上传/确认都不能改动接手结果：先把它名下的全部产物摘除。
+      const rows = this.db.prepare('SELECT content_key FROM artifacts WHERE claim_id=?').all(c.id) as {
+        content_key: string;
+      }[];
+      this.db.prepare('DELETE FROM artifacts WHERE claim_id=?').run(c.id);
+      result.push({ id: c.id, jobId: c.job_id, contentKeys: rows.map((r) => r.content_key) });
+    }
     const jobIds = [...new Set(due.map((c) => c.job_id))];
     const ph = placeholders(jobIds.length);
     this.db
@@ -680,7 +969,29 @@ export class DispatchService {
          )`,
       )
       .run(...jobIds);
-    return due.map((c) => c.id);
+    return result;
+  }
+
+  /** 过滤出在当前事务内已无任何 artifacts 行引用的内容键（去重）。 */
+  private distinctReferencedFilter(keys: string[]): string[] {
+    const unique = [...new Set(keys)];
+    if (unique.length === 0 || !this.store) return [];
+    const stillRef = this.db.prepare('SELECT 1 FROM artifacts WHERE content_key=? LIMIT 1');
+    return unique.filter((key) => stillRef.get(key) === undefined);
+  }
+
+  /** 事务提交后删除孤儿对象文件；失败只记录、不影响数据库一致性。 */
+  private async unlinkContentKeys(keys: string[]): Promise<void> {
+    if (!this.store || keys.length === 0) return;
+    await Promise.all(
+      keys.map(async (key) => {
+        try {
+          await this.store!.unlinkObjectIfUnreferenced(key, false);
+        } catch (err) {
+          console.error('[artifacts] 清理孤儿对象文件失败:', key, (err as Error).message);
+        }
+      }),
+    );
   }
 
   private jobDto(id: string): JobDto {
@@ -711,6 +1022,19 @@ export class DispatchService {
       .get(id) as { id: string } | undefined;
 
     const needed = j.status === 'pending' && agg.n > 0;
+    // 作业视图只展示“获准完成的那次执行”的产物；未完成作业为空数组。
+    const jobArtifacts =
+      j.status === 'done'
+        ? (
+            this.db
+              .prepare(
+                `SELECT a.id FROM artifacts a
+                 JOIN claims c ON c.id = a.claim_id
+                 WHERE a.job_id=? AND c.status='done' ORDER BY a.name ASC`,
+              )
+              .all(id) as { id: string }[]
+          ).map((r) => this.artifactDto(r.id))
+        : [];
     return {
       id: j.id,
       seq: j.seq,
@@ -724,6 +1048,8 @@ export class DispatchService {
       ready: disp ? disp.ready === 1 : false,
       demandRequestCount: agg.n,
       activeClaim: active ? this.claimDto(active.id) : null,
+      artifactSpecs: this.getSpecs(id),
+      artifacts: jobArtifacts,
     };
   }
 
@@ -775,6 +1101,9 @@ export class DispatchService {
       )
       .get(id) as ClaimRow & { job_title: string; dispatch_pri: number | null };
     const now = nowMs();
+    const claimArtifacts = (
+      this.db.prepare('SELECT id FROM artifacts WHERE claim_id=? ORDER BY name ASC').all(id) as { id: string }[]
+    ).map((r) => this.artifactDto(r.id));
     return {
       claimId: c.id,
       jobId: c.job_id,
@@ -787,6 +1116,8 @@ export class DispatchService {
       expired: c.status === 'active' && c.expires_at <= now,
       jobTitle: c.job_title,
       priority: c.dispatch_pri === null ? undefined : priorityOf(c.dispatch_pri),
+      artifactSpecs: this.getSpecs(c.job_id),
+      artifacts: claimArtifacts,
     };
   }
 }

@@ -12,13 +12,15 @@
  *   5. 打印可读中文结果，全部通过退出码 0，否则 1；75s 全局硬超时退出 2。
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createServer as createNetServer, type AddressInfo } from 'node:net';
-import { createWriteStream, mkdirSync, writeFileSync } from 'node:fs';
+import { createServer as createNetServer, connect as netConnect, type AddressInfo } from 'node:net';
+import { createWriteStream, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { DispatchClient, ClientHttpError } from '../src/client.js';
 import type { ClaimDto } from '../src/service.js';
+import { artifactContent, expectedSha256, hashFileStream } from '../src/artifact-content.js';
+import { createReadStream } from 'node:fs';
 import { sleep } from '../src/util.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -184,8 +186,17 @@ interface StartedServer {
 }
 
 async function startServer(phase: string, port: number, dbPath: string, extraEnv: NodeJS.ProcessEnv = {}): Promise<StartedServer> {
+  // 产物目录按数据库文件确定性派生：同一库的强杀重启（B1→B2）必须复用同一对象存储，
+  // 这样已确认的产物文件在重启后仍可被下载/复用。
+  const artifactDir = extraEnv.ARTIFACT_DIR ?? artifactDirFor(dbPath);
   const proc = spawnProc(`server-${phase}`, tsxLaunchArgs('src/server.ts'), {
-    env: { PORT: String(port), HOST: '127.0.0.1', DB_PATH: dbPath, ...extraEnv },
+    env: {
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      DB_PATH: dbPath,
+      ARTIFACT_DIR: artifactDir,
+      ...extraEnv,
+    },
   });
   const url = `http://127.0.0.1:${port}`;
   const client = new DispatchClient(url);
@@ -219,11 +230,28 @@ function spawnWorker(id: string, port: number, extraEnv: NodeJS.ProcessEnv = {})
       POLL_INTERVAL_MS: '70',
       WORK_MS: '120',
       CLAIM_TTL_MS: '30000',
+      WORK_DIR: resolve(RUN_DIR, `work-${id}`),
       ...extraEnv,
     },
     forward: true,
     prefix: `${id} `,
   });
+}
+
+/** 与 startServer 一致的确定性产物目录派生（同库重启复用同一对象存储）。 */
+function artifactDirFor(dbPath: string): string {
+  return dbPath.replace(/\.db$/, '') + '.artstore';
+}
+
+/** 读取子进程常驻内存（kB），用于证明 64 MiB 流式传输不会整文件驻留服务端内存。 */
+function rssKb(pid: number | undefined): number {
+  if (!pid) return -1;
+  try {
+    const m = readFileSync(`/proc/${pid}/status`, 'utf8').match(/VmRSS:\s+(\d+)\s+kB/);
+    return m ? Number(m[1]) : -1;
+  } catch {
+    return -1;
+  }
 }
 
 async function expectClientError(
@@ -484,6 +512,21 @@ async function phaseB(port: number, dbPath: string): Promise<void> {
   const beforeKill = (await api1.getRequest('req-crash')).request;
   check(P, 'B 强杀前调级已通过 HTTP 确认（urgent 已提交）', beforeKill.priority === 'urgent');
 
+  // 额外的“产物交接 + 强杀恢复”场景：一个已交齐文件并确认的带产物作业。
+  await api1.registerJob({ jobId: 'crash-art', title: '带产物崩溃作业', artifacts: ['tile.bin'] });
+  await api1.createRequest({ requestId: 'req-crash-art', targetJobId: 'crash-art' });
+  const artClaim = (await api1.claimNext({ workerId: 'crash-w1', ttlMs: 30_000 })).claim!;
+  const artWant = await expectedSha256('crash-art', 'tile.bin', 8192);
+  const artUp = await api1.uploadArtifact(artClaim.claimId, 'crash-art', 'tile.bin',
+    artifactContent('crash-art', 'tile.bin', 8192));
+  check(P, 'B 强杀前带产物作业已流式交文件', artUp.artifact.sha256 === artWant && artUp.artifact.sizeBytes === 8192);
+  const artDone = await api1.completeClaim(artClaim.claimId, 'crash-w1');
+  check(P, 'B 强杀前带产物作业已获准完成', artDone.claim.status === 'done');
+  // 植入一个残留临时文件，验证重启启动清理。
+  const bArtifactTmp = resolve(artifactDirFor(dbPath), 'tmp');
+  mkdirSync(bArtifactTmp, { recursive: true });
+  writeFileSync(resolve(bArtifactTmp, 'stale__crash.part'), 'stale');
+
   emit('   —— 对服务进程发送 SIGKILL（模拟强制结束/掉电级崩溃）——');
   const b1Pid = server1.proc.child.pid;
   const exitInfo = await killHard(server1.proc);
@@ -511,6 +554,25 @@ async function phaseB(port: number, dbPath: string): Promise<void> {
 
   const leafAfter = (await api2.getJob('crash-leaf')).job;
   check(P, 'B 重启后恢复已确认的完成状态（crash-leaf=done）', leafAfter.status === 'done', `status=${leafAfter.status}`);
+
+  // 带产物作业：已确认状态、产物行、对象文件在强杀后全部可恢复并可继续下载/复用。
+  const artJobAfter = (await api2.getJob('crash-art')).job;
+  check(P, 'B 重启后带产物作业恢复 done 且产物行仍在（claimId 指向已完成回执）',
+    artJobAfter.status === 'done' && artJobAfter.artifacts.length === 1 &&
+      artJobAfter.artifacts[0].claimId === artClaim.claimId && artJobAfter.artifacts[0].sha256 === artWant);
+  const bDlDir = resolve(RUN_DIR, 'downloads-B');
+  mkdirSync(bDlDir, { recursive: true });
+  const artDl = await api2.downloadJobArtifact('crash-art', 'tile.bin', resolve(bDlDir, 'tile.bin'));
+  const artLocal = await hashFileStream(createReadStream(resolve(bDlDir, 'tile.bin')));
+  check(P, 'B 强杀重启后已确认产物文件仍可流式下载且 sha256 逐字节一致（后续请求可复用）',
+    artDl.bytes === 8192 && artDl.sha256 === artWant && artLocal.sha256 === artWant,
+    `chunks=${artDl.chunks} 峰值块=${artDl.maxChunkBytes}B`);
+  const artReqAfter = (await api2.getRequest('req-crash-art')).request;
+  check(P, 'B 重启后以已完成产物作业为目标的请求恢复为 done（直接复用，不重复派工）',
+    artReqAfter.status === 'done' && artReqAfter.targetStatus === 'done');
+  check(P, 'B 重启清理了强杀前残留的上传中段临时文件（.part 数=0）',
+    readdirSync(resolve(artifactDirFor(dbPath), 'tmp')).filter((f) => f.endsWith('.part')).length === 0);
+  rmSync(bDlDir, { recursive: true, force: true });
 
   const midClaimAfter = (await api2.getClaim(midClaimId)).claim;
   check(P, 'B 重启后恢复在途领取（status=active）', midClaimAfter.status === 'active', `status=${midClaimAfter.status}`);
@@ -628,6 +690,224 @@ async function phaseC(port: number, dbPath: string): Promise<void> {
   info('阶段 C 服务已优雅停止');
 }
 
+// ---------------------------------------------------------------- 阶段 D · 产物文件交接
+
+const BIG = 64 * 1024 * 1024; // 64 MiB
+
+async function phaseD(port: number, dbPath: string): Promise<void> {
+  section('阶段 D · 文件交接：声明产物交齐才放行 / 中断保持未完成 / 到期接手隔离 / 64MiB 双向流式');
+  const server = await startServer('D', port, dbPath, {
+    CLAIM_TTL_MS: '30000',
+    SWEEP_INTERVAL_MS: '500',
+    MAX_ARTIFACT_BYTES: String(128 * 1024 * 1024),
+  });
+  info(`服务 D 已启动 :${port}，库=${dbPath}，产物目录=${resolve(artifactDirFor(dbPath))}`);
+  const api = server.client;
+  const P = 'D';
+  const dlDir = resolve(RUN_DIR, 'downloads-D');
+  mkdirSync(dlDir, { recursive: true });
+
+  // ---- D1：声明产物的作业，未交齐不能完成；交齐并用有效回执确认后才放行后继 ----
+  await api.registerJob({ jobId: 'd-leaf', title: '带产物底层', artifacts: ['map.pbf', 'meta.json'] });
+  await api.registerJob({ jobId: 'd-mid', title: '中层（无产物）', dependencies: ['d-leaf'] });
+  await api.registerJob({ jobId: 'd-target', title: '带产物目标', dependencies: ['d-mid'], artifacts: ['report.txt'] });
+  await api.createRequest({ requestId: 'd-req', targetJobId: 'd-target' });
+
+  const leafClaim = (await api.claimNext({ workerId: 'd-w1', ttlMs: 30_000 })).claim!;
+  check(P, 'D1 领取回执自带产物规格（2 个待交文件）',
+    leafClaim.jobId === 'd-leaf' && leafClaim.artifactSpecs.map((a) => a.name).join(',') === 'map.pbf,meta.json',
+    `specs=${leafClaim.artifactSpecs.map((a) => a.name).join(',')}`);
+
+  const noFiles = await expectClientError(() => api.completeClaim(leafClaim.claimId, 'd-w1'));
+  check(P, 'D1 一个文件都没交 → 确认完成被闸门拒绝（409 artifacts_incomplete，作业保持未完成）',
+    noFiles?.status === 409 && noFiles.code === 'artifacts_incomplete' &&
+      JSON.stringify(noFiles.body).includes('map.pbf') && JSON.stringify(noFiles.body).includes('meta.json'),
+    noFiles ? `${noFiles.status}/${noFiles.code}` : '未报错');
+
+  // 只交一个仍不完整。
+  await api.uploadArtifact(leafClaim.claimId, 'd-leaf', 'map.pbf', artifactContent('d-leaf', 'map.pbf', 4096));
+  const oneMissing = await expectClientError(() => api.completeClaim(leafClaim.claimId, 'd-w1'));
+  check(P, 'D1 只交 1/2 个产物 → 仍被拒绝，缺失项精确为 meta.json',
+    oneMissing?.code === 'artifacts_incomplete' &&
+      (oneMissing.body as { error?: { details?: { missing?: string[] } } }).error?.details?.missing?.join(',') === 'meta.json',
+    oneMissing ? `${oneMissing.status}/${oneMissing.code}` : '未报错');
+
+  // 未声明的产物名不能上传。
+  const badName = await expectClientError(() =>
+    api.uploadArtifact(leafClaim.claimId, 'd-leaf', 'evil.sh', artifactContent('d-leaf', 'evil.sh', 16)),
+  );
+  check(P, 'D1 上传未声明产物名 → 400 bad_request', badName?.status === 400 && badName.code === 'bad_request',
+    badName ? `${badName.status}/${badName.code}` : '未报错');
+
+  const metaWant = await expectedSha256('d-leaf', 'meta.json', 2048);
+  const upMeta = await api.uploadArtifact(leafClaim.claimId, 'd-leaf', 'meta.json', artifactContent('d-leaf', 'meta.json', 2048));
+  check(P, 'D1 第二个产物流式上传成功且 sha256 与独立期望一致',
+    upMeta.artifact.sha256 === metaWant && upMeta.clientSha256 === metaWant && upMeta.artifact.sizeBytes === 2048,
+    `sha=${upMeta.artifact.sha256.slice(0, 16)}… chunks=${upMeta.chunks} 峰值块=${upMeta.maxChunkBytes}B`);
+
+  // 覆盖上传同名文件：回执内 upsert，最终以最后一次为准。
+  const upOver = await api.uploadArtifact(leafClaim.claimId, 'd-leaf', 'meta.json', artifactContent('d-leaf', 'meta.json', 2048));
+  check(P, 'D1 同名产物覆盖上传幂等（内容寻址复用同一对象，reusedObject=true）',
+    upOver.reusedObject === true && upOver.artifact.artifactId === upMeta.artifact.artifactId);
+
+  const leafDone = await api.completeClaim(leafClaim.claimId, 'd-w1');
+  check(P, 'D1 两个产物交齐 + 有效回执 → 作业 d-leaf 获准完成', leafDone.claim.status === 'done');
+  const leafView = (await api.getJob('d-leaf')).job;
+  check(P, 'D1 作业视图展示“获准完成那次执行”的 2 个产物且 claimId 指向已完成回执',
+    leafView.status === 'done' && leafView.artifacts.length === 2 &&
+      leafView.artifacts.every((a) => a.claimId === leafClaim.claimId));
+
+  // 后继在 d-leaf 放行后才被唤醒；先确认 d-mid（无产物）可直接完成。
+  const midClaim = (await api.claimNext({ workerId: 'd-w2', ttlMs: 30_000 })).claim;
+  check(P, 'D1 前置交齐放行后，无产物中层 d-mid 才可领取', midClaim?.jobId === 'd-mid', `got=${midClaim?.jobId ?? 'null'}`);
+  const midDone = await api.completeClaim(midClaim!.claimId, 'd-w2');
+  check(P, 'D1 无产物作业无需任何文件即可确认（存量语义保留）', midDone.claim.status === 'done' && midDone.claim.artifacts.length === 0);
+
+  // ---- D2：后继 worker 能读取各直接前置“获准完成那次执行”所交的文件 ----
+  const targetClaim = (await api.claimNext({ workerId: 'd-w3', ttlMs: 30_000 })).claim!;
+  check(P, 'D2 链路放行到带产物目标 d-target', targetClaim.jobId === 'd-target');
+  const handoff = await api.listJobArtifacts('d-leaf');
+  check(P, 'D2 后继可列出直接前置 d-leaf 获准完成执行所交的 2 个文件', handoff.artifacts.length === 2);
+  const dlPath = resolve(dlDir, 'leaf-map.pbf');
+  const dl = await api.downloadJobArtifact('d-leaf', 'map.pbf', dlPath);
+  const wantMap = await expectedSha256('d-leaf', 'map.pbf', 4096);
+  const localHash = await hashFileStream(createReadStream(dlPath));
+  check(P, 'D2 后继流式下载前置产物，字节/sha256/响应头三者一致',
+    dl.bytes === 4096 && dl.sha256 === wantMap && localHash.sha256 === wantMap &&
+      dl.headerSha256 === wantMap && dl.headerSize === 4096,
+    `chunks=${dl.chunks} 峰值块=${dl.maxChunkBytes}B`);
+  check(P, 'D2 在途回执（active）的产物不可经回执接口下载',
+    (await expectClientError(() =>
+      api.downloadClaimArtifact(targetClaim.claimId, 'report.txt', resolve(dlDir, 'should-not-exist'))))?.code === 'claim_not_done');
+
+  const upReport = await api.uploadArtifact(targetClaim.claimId, 'd-target', 'report.txt', artifactContent('d-target', 'report.txt', 1024));
+  check(P, 'D2 目标产物上传成功', upReport.artifact.sizeBytes === 1024);
+  await api.completeClaim(targetClaim.claimId, 'd-w3');
+  const dReq = (await api.getRequest('d-req')).request;
+  check(P, 'D2 整条链（含文件交接）完成后请求 d-req=done', dReq.status === 'done' && dReq.targetStatus === 'done');
+
+  // ---- D3：上传中断 → 作业保持未完成；回执过期后按剩余需求接手，旧回执迟到上传/确认无效 ----
+  await api.registerJob({ jobId: 'd-take', title: '到期接手带产物作业', artifacts: ['a.dat'] });
+  await api.createRequest({ requestId: 'd-take-req', targetJobId: 'd-take' });
+  const oldClaim = (await api.claimNext({ workerId: 'd-old', ttlMs: 1000 })).claim!;
+
+  // 用裸 socket 发送部分请求体后强行断开，模拟上传中断。
+  await new Promise<void>((resolveUpload) => {
+    const socket = netConnect(port, '127.0.0.1', () => {
+      socket.write(
+        `PUT /api/claims/${oldClaim.claimId}/jobs/d-take/artifacts/a.dat HTTP/1.1\r\nHost: 127.0.0.1\r\n` +
+          `Content-Type: application/octet-stream\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n`,
+      );
+      socket.write(Buffer.alloc(120_000, 5));
+      setTimeout(() => socket.destroy(), 150);
+    });
+    socket.on('close', () => setTimeout(resolveUpload, 400));
+  });
+  const afterInterrupt = await expectClientError(() => api.completeClaim(oldClaim.claimId, 'd-old'));
+  check(P, 'D3 上传中断后作业保持未完成（缺 a.dat，临时文件已丢弃）',
+    afterInterrupt?.code === 'artifacts_incomplete', afterInterrupt?.code ?? '未报错');
+  const tmpLeftovers = readdirSync(resolve(artifactDirFor(dbPath), 'tmp')).filter((f) => f.endsWith('.part'));
+  check(P, 'D3 中断上传不残留 .part 临时文件', tmpLeftovers.length === 0, `残留=${tmpLeftovers.length}`);
+
+  await sleep(1400); // 超过 1000ms 原期限（500ms 清扫 + 惰性到期双保险）。
+  const lateUp = await expectClientError(() =>
+    api.uploadArtifact(oldClaim.claimId, 'd-take', 'a.dat', artifactContent('d-take', 'a.dat', 128)),
+  );
+  check(P, 'D3 旧回执过期后的迟到上传被拒（409 claim_expired），不能改动接手结果',
+    lateUp?.status === 409 && lateUp.code === 'claim_expired', lateUp ? `${lateUp.status}/${lateUp.code}` : '未报错');
+  const lateDone = await expectClientError(() => api.completeClaim(oldClaim.claimId, 'd-old'));
+  check(P, 'D3 旧回执过期后的迟到确认仍被拒', lateDone?.code === 'claim_expired', lateDone?.code ?? '未报错');
+
+  const newClaim = (await api.claimNext({ workerId: 'd-new', ttlMs: 30_000 })).claim;
+  check(P, 'D3 回执过期后按剩余需求由他人接手（新回执、同作业、不带旧半成品）',
+    !!newClaim && newClaim.jobId === 'd-take' && newClaim.claimId !== oldClaim.claimId && newClaim.artifacts.length === 0,
+    `new=${newClaim?.claimId ?? 'null'} carried=${newClaim?.artifacts.length ?? -1}`);
+  const takeUp = await api.uploadArtifact(newClaim!.claimId, 'd-take', 'a.dat', artifactContent('d-take', 'a.dat', 4096));
+  const takeDone = await api.completeClaim(newClaim!.claimId, 'd-new');
+  check(P, 'D3 接手回执交齐文件后正常完成', takeDone.claim.status === 'done' && takeUp.artifact.claimId === newClaim!.claimId);
+  const finalArts = (await api.listJobArtifacts('d-take')).artifacts;
+  check(P, 'D3 作业最终产物只属于接手成功的那次执行（旧回执产物已清除）',
+    finalArts.length === 1 && finalArts[0].claimId === newClaim!.claimId);
+  const oldArts = (await api.listClaimArtifacts(oldClaim.claimId)).artifacts;
+  check(P, 'D3 旧回执名下产物为空（到期即摘除，迟到上传无法复活）', oldArts.length === 0);
+
+  // ---- D4：64 MiB 文件服务端 + worker 端双向流式，两端都不整文件缓冲 ----
+  await api.registerJob({ jobId: 'd-big', title: '64MiB 产物作业', artifacts: ['big-1.bin', 'big-2.bin'] });
+  await api.createRequest({ requestId: 'd-big-req', targetJobId: 'd-big' });
+  const bigClaim = (await api.claimNext({ workerId: 'd-big-w', ttlMs: 120_000 })).claim!;
+  check(P, 'D4 领取 64MiB 作业', bigClaim.jobId === 'd-big');
+
+  const rssBefore = rssKb(server.proc.child.pid);
+  const wantBig1 = await expectedSha256('d-big', 'big-1.bin', BIG);
+  const bigUp1 = await timed('D4-upload-64MiB', () =>
+    api.uploadArtifact(bigClaim.claimId, 'd-big', 'big-1.bin', artifactContent('d-big', 'big-1.bin', BIG)),
+  );
+  check(P, `D4 64 MiB 上传①：精确 ${BIG} 字节、1024 个 64KiB 块、单块峰值=65536（非整文件缓冲）`,
+    bigUp1.value.bytes === BIG && bigUp1.value.chunks === 1024 && bigUp1.value.maxChunkBytes === 65536 &&
+      bigUp1.value.artifact.sha256 === wantBig1 && bigUp1.value.clientSha256 === wantBig1,
+    `耗时 ${bigUp1.ms.toFixed(0)}ms chunks=${bigUp1.value.chunks} 峰值=${bigUp1.value.maxChunkBytes}B`);
+
+  const bigUp2 = await api.uploadArtifact(bigClaim.claimId, 'd-big', 'big-2.bin', artifactContent('d-big', 'big-2.bin', BIG));
+  const wantBig2 = await expectedSha256('d-big', 'big-2.bin', BIG);
+  check(P, 'D4 64 MiB 上传②同样按 64KiB 块流动且摘要一致',
+    bigUp2.bytes === BIG && bigUp2.maxChunkBytes === 65536 && bigUp2.artifact.sha256 === wantBig2);
+
+  const rssAfterUp = rssKb(server.proc.child.pid);
+  const growth = rssAfterUp - rssBefore;
+  check(P, `D4 连传两个 64MiB 后服务端 RSS 仅增长 ${growth}KB（远小于一个文件 65536KB，证明落盘流式、不整缓冲）`,
+    growth >= 0 && growth < 48 * 1024, `RSS ${rssBefore}KB → ${rssAfterUp}KB`);
+
+  await api.completeClaim(bigClaim.claimId, 'd-big-w');
+  const bigDl = await timed('D4-download-64MiB', () =>
+    api.downloadJobArtifact('d-big', 'big-1.bin', resolve(dlDir, 'big-1.bin')),
+  );
+  const bigLocal = await hashFileStream(createReadStream(resolve(dlDir, 'big-1.bin')));
+  check(P, `D4 64 MiB 下载：${BIG} 字节、1024 块、单块峰值=65536，落盘复核 sha256 一致（worker 端不整缓冲）`,
+    bigDl.value.bytes === BIG && bigDl.value.chunks === 1024 && bigDl.value.maxChunkBytes === 65536 &&
+      bigDl.value.sha256 === wantBig1 && bigLocal.sha256 === wantBig1 && bigLocal.bytes === BIG,
+    `耗时 ${bigDl.ms.toFixed(0)}ms chunks=${bigDl.value.chunks}`);
+
+  // 第二个 64MiB 同样完整流式下载，凑齐“2 上 2 下”四次 64MiB 传输。
+  const bigDl2 = await api.downloadJobArtifact('d-big', 'big-2.bin', resolve(dlDir, 'big-2.bin'));
+  const bigLocal2 = await hashFileStream(createReadStream(resolve(dlDir, 'big-2.bin')));
+  check(P, 'D4 第二个 64 MiB 下载同样块级流动且摘要一致',
+    bigDl2.bytes === BIG && bigDl2.maxChunkBytes === 65536 && bigDl2.chunks === 1024 &&
+      bigDl2.sha256 === wantBig2 && bigLocal2.sha256 === wantBig2,
+    `chunks=${bigDl2.chunks} 峰值=${bigDl2.maxChunkBytes}B`);
+
+  const monitor = await api.transfers();
+  const bigTransfers = monitor.transfers.filter((t) => t.bytes === BIG);
+  check(P, `D4 服务端传输观测台记录全部 4 次 64MiB 传输（2 上 2 下），每次峰值块≤65536`,
+    bigTransfers.length === 4 && bigTransfers.every((t) => t.maxChunkBytes <= 65536 && t.chunks === 1024),
+    `记录=${bigTransfers.length} 全局峰值=${Math.max(0, ...bigTransfers.map((t) => t.maxChunkBytes))}B`);
+
+  // ---- D5：真实 worker 多进程端到端跑带产物依赖链（含前置产物读取与自身产物上传） ----
+  await api.registerJob({ jobId: 'd-wk-leaf', title: 'worker 链-底层', artifacts: ['out.bin'] });
+  await api.registerJob({ jobId: 'd-wk-next', title: 'worker 链-后继', dependencies: ['d-wk-leaf'], artifacts: ['next.txt'] });
+  await api.createRequest({ requestId: 'd-wk-req', targetJobId: 'd-wk-next' });
+  emit('   —— 启动 2 个真实 worker 子进程跑带产物依赖链（ARTIFACT_SIZE=32768，实时日志）——');
+  const wk = [1, 2].map((i) =>
+    spawnWorker(`dproc-${i}`, port, { ARTIFACT_SIZE: '32768', CLAIM_TTL_MS: '30000', WORK_MS: '40' }),
+  );
+  await api.waitFor(
+    '带产物 worker 链请求 done',
+    async () => (await api.getRequest('d-wk-req')).request.status === 'done',
+    { timeoutMs: 30_000, intervalMs: 200 },
+  );
+  for (const w of wk) await stopGracefully(w, 5000);
+  const wkLeafArts = (await api.listJobArtifacts('d-wk-leaf')).artifacts;
+  const wkNextArts = (await api.listJobArtifacts('d-wk-next')).artifacts;
+  check(P, 'D5 真实 worker 完成链路：底层与后继各交齐其声明产物',
+    wkLeafArts.length === 1 && wkNextArts.length === 1 && wkLeafArts[0].sizeBytes === 32768 && wkNextArts[0].sizeBytes === 32768);
+  const wkDl = await api.downloadJobArtifact('d-wk-leaf', 'out.bin', resolve(dlDir, 'wk-leaf-out.bin'));
+  const wkWant = await expectedSha256('d-wk-leaf', 'out.bin', 32768);
+  check(P, 'D5 worker 链产物可被后继/外部完整流式下载且摘要一致', wkDl.sha256 === wkWant && wkDl.bytes === 32768);
+
+  await stopGracefully(server.proc, 5000);
+  rmSync(resolve(RUN_DIR, 'downloads-D'), { recursive: true, force: true });
+  info('阶段 D 服务已优雅停止');
+}
+
 // ---------------------------------------------------------------- 主流程
 
 async function main(): Promise<number> {
@@ -647,9 +927,11 @@ async function main(): Promise<number> {
     const portA = await getFreePort();
     const portB = await getFreePort();
     const portC = await getFreePort();
+    const portD = await getFreePort();
     await phaseA(portA, resolve(RUN_DIR, 'func.db'));
     await phaseB(portB, resolve(RUN_DIR, 'crash.db'));
     await phaseC(portC, resolve(RUN_DIR, 'perf.db'));
+    await phaseD(portD, resolve(RUN_DIR, 'artifacts.db'));
   } finally {
     clearTimeout(hardTimer);
     await cleanupAll();

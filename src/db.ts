@@ -75,6 +75,35 @@ CREATE TABLE IF NOT EXISTS dispatch (
   seq     INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_dispatch_pick ON dispatch(ready, claimed, pri, seq);
+
+-- 作业声明的产物规格：声明有产物的作业必须交齐每个 name 对应的文件并由有效回执确认，
+-- 作业才能 done；无产物的作业不写任何行，行为与无文件派工完全一致。
+CREATE TABLE IF NOT EXISTS job_artifact_specs (
+  job_id      TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  name        TEXT NOT NULL,
+  seq         INTEGER NOT NULL,
+  PRIMARY KEY (job_id, name)
+) WITHOUT ROWID;
+
+-- 已完成上传的产物实例：绑定到“某次执行（回执 claim）”。
+-- 后继 worker 通过 job_id 读取该作业“获准完成的那次执行”所交的文件（status='done' 的 claim）。
+-- content_key 为内容寻址键（sha256），同一内容在 objects/ 下只存一份，引用计数由行集合决定。
+CREATE TABLE IF NOT EXISTS artifacts (
+  id           TEXT PRIMARY KEY,
+  job_id       TEXT NOT NULL REFERENCES jobs(id),
+  claim_id     TEXT NOT NULL REFERENCES claims(id),
+  name         TEXT NOT NULL,
+  size_bytes   INTEGER NOT NULL,
+  sha256       TEXT NOT NULL,
+  content_key  TEXT NOT NULL,
+  created_at   INTEGER NOT NULL
+);
+-- 一次回执内同一产物名唯一（覆盖上传即 upsert 替换旧行）。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_artifacts_claim_name ON artifacts(claim_id, name);
+-- 后继按“作业 + 产物名”定位已完成执行所交文件。
+CREATE INDEX IF NOT EXISTS idx_artifacts_job_name ON artifacts(job_id, name);
+CREATE INDEX IF NOT EXISTS idx_artifacts_claim ON artifacts(claim_id);
+CREATE INDEX IF NOT EXISTS idx_artifacts_content ON artifacts(content_key);
 `;
 
 export type Db = Database.Database;
