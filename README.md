@@ -4,9 +4,11 @@
 提交方登记作业与前置依赖、发起普通/紧急发布请求、调级或撤回未完成请求、查询状态；
 多个**独立工作进程**通过 HTTP 从同一服务竞争领活；紧急优先级沿依赖链逐层传播；
 请求调级/撤回后，共享作业的去留与优先级由剩余请求决定；回执到期失效、可被接手；
-服务被 `SIGKILL` 强杀重启后状态完整恢复，领取沿用原到期时间。
+**同机可起两个服务实例共用同一个 SQLite 文件（WAL），两个端口都能接单和竞争派工，
+支持滚动重启**；任一实例被 `SIGKILL` 强杀后，存活实例保留已确认状态与原领取期限，
+能继续确认或到期接手；单实例崩溃重启后状态同样完整恢复。
 
-- 一键端到端验证：`npm install && npm run verify`（本机实测 **59 项断言全部通过，约 10 秒**，远低于 80 秒预算）
+- 一键端到端验证：`npm install && npm run verify`（本机实测 **105 项断言全部通过，约 15 秒**，远低于 80 秒预算）
 - 自带可交互样例：`npm run sample`（自动起服务 + 3 个 worker，约 10 秒）
 - 手动 curl 样例：先 `npm start`，再 `bash examples/demo-curl.sh`
 
@@ -22,17 +24,19 @@ npm install
 npm run verify
 ```
 
-`npm run verify` 会在 `data/verify/<时间戳>/` 下为三个阶段各建一个独立 SQLite 库，
-自动拉起 3 个服务子进程（不同端口）与 4 个真实 worker 子进程，依次覆盖：
+`npm run verify` 会在 `data/verify/<时间戳>/` 下建立运行目录（日志、result.json），
+SQLite 库文件放在本机临时目录（保障多实例 WAL 共享内存可用，结束后复制回运行目录），
+自动拉起 **A/B/C 各 1 个 + D 阶段 2 个服务子进程**（不同端口）与 4 个真实 worker 子进程，依次覆盖：
 
 | 阶段 | 覆盖内容 |
 | --- | --- |
 | A | 20 路并发领取突发竞争 8 个作业；4 个独立 worker 进程跑完 12 个作业；共享依赖的紧急优先级传播、降级/升级、撤回；在途领取撤回后仍可在原期限完成；已完成作业直接复用；回执到期 409 失效与他人接手；状态机/参数负例 |
 | B | 三层依赖链上领取并完成底层、中层在途领取、调级已确认 → 对**真实服务进程**发 `SIGKILL`（校验 PID 死亡）→ 同库同端口重启 → 请求变更/完成状态/在途领取恢复，`expiresAtEpochMs` 逐毫秒不变 → 原回执完成 → 目标以紧急优先级被领并完成 |
 | C | 批量播种 **20 000 个无关普通可领作业**；测量“调级短链请求 / 撤回短链请求 / 领取下一项”三个操作耗时（实测各约 **2 ms**，阈值 1000 ms）；用 `EXPLAIN QUERY PLAN` 证明领取走 `idx_dispatch_pick` 覆盖索引、无全表扫描；撤回后 2 万噪声队列数量不变 |
+| D | **双实例共用同一 SQLite 文件**：两个端口都能接单/争领；单条查询基于同一已提交视图并实时读到另一实例已确认写入（并发写下 80+ 次观察零矛盾）；领取按紧急优先、同级按登记顺序，16 路跨实例并发争领 8 个作业恰好 8 个回执（每作业最多一个有效回执）；**持有 2 秒写锁期间**两实例健康检查与单条状态查询均 **<500ms**、等待中的写请求解锁后自行继续、跨过原期限的在途确认返回 409 到期、已合法完成的重复确认保持幂等；**SIGKILL 强杀一个实例**后存活实例保留已确认状态与原领取期限、继续确认/到期接手；同库同端口**滚动重启**新实例、老实例下线后新实例独立支撑 |
 
 结束后控制台打印中文 `✅/❌` 明细与汇总；产物在运行目录：`result.json`（机器可读结果）、
-`verify.log`（完整转录）、`logs/*.log`（每个服务/worker 的原始日志）、三个 `*.db`。
+`verify.log`（完整转录）、`logs/*.log`（每个服务/worker 的原始日志）、四个 `*.db`。
 全部通过时退出码 `0`，有失败 `1`，75 秒硬超时 `2`。
 
 其他命令：
@@ -62,6 +66,7 @@ bash examples/demo-curl.sh   # 对已运行的 npm start 做 curl 走查
 | `CLAIM_TTL_MS` | `30000` | 领取回执默认有效期；领取请求也可用 body 里的 `ttlMs` 覆盖（服务端钳制到 500ms–1h） |
 | `SWEEP_INTERVAL_MS` | `2000` | 后台到期清扫间隔；领取/完成时也会惰性到期 |
 | `MAX_BODY_BYTES` | `33554432` | HTTP 请求体上限（批量播种需要较大 body） |
+| `WRITE_LOCK_WAIT_MS` | `9000` | 写请求等待 SQLite 写锁的最长时间（异步退避重试，不阻塞事件循环） |
 
 示例：
 
@@ -69,11 +74,25 @@ bash examples/demo-curl.sh   # 对已运行的 npm start 做 curl 走查
 PORT=9000 DB_PATH=/data/map-dispatch.db CLAIM_TTL_MS=15000 npm start
 ```
 
+### 同机双实例（滚动重启）
+
+```bash
+# 终端 1：实例 A
+PORT=8787 DB_PATH=/data/map-dispatch.db npm start
+# 终端 2：实例 B（同一个 SQLite 文件，另一个端口）
+PORT=8788 DB_PATH=/data/map-dispatch.db npm start
+```
+
+两个实例都能接单（登记作业/创建请求）和竞争派工（领取/确认）；数据经 SQLite WAL 实时共享。
+滚动重启：先启动替换实例（同库新端口或同端口），再下线老实例，全程不中断服务。
+**注意**：多实例共用 WAL 依赖共享内存（mmap）与 POSIX 锁，库文件必须位于**本机文件系统**
+（本机磁盘、tmpfs）；NFS、Docker/桌面版宿主机共享挂载等不支持（服务检测到不可用时会给出明确报错）。
+
 ### 工作进程环境变量（`npm run worker`）
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `SERVER_URL` | `http://127.0.0.1:8787` | 服务地址 |
+| `SERVER_URL` | `http://127.0.0.1:8787` | 服务地址（双实例时任一端口均可） |
 | `WORKER_ID` | `worker-<pid>-<随机>` | 进程标识，会记入领取记录与统计 |
 | `POLL_INTERVAL_MS` | `150` | 无活时轮询间隔（带随机抖动） |
 | `WORK_MS` | `120` | 模拟单个作业执行耗时基数（实际加 0–60% 抖动） |
@@ -290,10 +309,17 @@ GET /api/claims?jobId=exp-job&status=active&limit=100   // status: active|done|e
 ### 3.4 运维与诊断
 
 ```http
-GET /api/health                                  // { ok, time, db }
-GET /api/stats                                    // jobs/requests/claims/dispatch 计数
-GET /api/debug/query-plan?priority=urgent|normal  // 领取 SQL 的 EXPLAIN QUERY PLAN
+GET  /api/health                                  // { ok, time, db }（真实读一次已提交快照）
+GET  /api/stats                                    // jobs/requests/claims/dispatch 计数
+GET  /api/debug/query-plan?priority=urgent|normal  // 领取 SQL 的 EXPLAIN QUERY PLAN
+POST /api/debug/hold-lock  { "ms": 2000 }          // 调试：异步持有写锁 ms 毫秒（≤10000）
 ```
+
+`POST /api/debug/hold-lock` 用于复现“长时间写事务”场景：它在独立连接上
+`BEGIN IMMEDIATE` 获取写锁、真实写入一条探针记录（`kv_meta.write_lock_probe`），
+**异步**持有指定时长后提交（响应在锁释放后返回）。持有期间：
+本实例事件循环不阻塞，两个实例的健康检查/单条查询仍读已提交快照（WAL 读不阻塞写）；
+两个实例的写请求进入异步等待，锁释放后自行继续。已有其他写事务时返回 `409 write_lock_busy`。
 
 `GET /api/stats` 示例（空队列时计数均为 `0` 而非 `null`）：
 
@@ -322,9 +348,11 @@ GET /api/debug/query-plan?priority=urgent|normal  // 领取 SQL 的 EXPLAIN QUER
 | `demand` | 每个请求对闭包内每个作业的需求贡献 `(job_id, request_id, pri)` | PK `(job_id, request_id)`；`(request_id)` 支撑调级/撤回；`(job_id,pri)` 支撑聚合 |
 | `claims` | 领取回执 | **部分唯一索引 `UNIQUE(job_id) WHERE status='active'`**：同一作业最多一个有效领取；`(status, expires_at)` 支撑到期清扫 |
 | `dispatch` | 派工队列物化表 | `(ready, claimed, pri, seq)` 复合索引支撑领取；`pri`=剩余需求最高优先级，`ready`=前置全完成，`claimed`=有有效领取 |
+| `kv_meta` | 通用元信息 | 调试写锁探针等内部记录 |
 
 SQLite 打开参数：`journal_mode=WAL`、`synchronous=FULL`（进程被 `SIGKILL` 也不丢已提交事务）、
-`foreign_keys=ON`、`busy_timeout=5000`。
+`foreign_keys=ON`；启动期 `busy_timeout=5000`（建表/对账可等待对端写锁），
+运行期 `busy_timeout=0`（写等待改由服务层异步退避重试，事件循环永不阻塞）。
 
 ### 4.2 优先级如何传播、降级与撤回
 
@@ -340,15 +368,27 @@ SQLite 打开参数：`journal_mode=WAL`、`synchronous=FULL`（进程被 `SIGKI
 - 已完成作业不进 `dispatch`；任何请求 targeting 已完成作业直接 `done`；
   作业完成后其直接后继的 `ready` 用一条带 `NOT EXISTS(未完成前置)` 的集合 UPDATE 唤醒。
 
-### 4.3 并发领取与“同一作业最多一个有效领取”
+### 4.3 多实例并发模型：写锁异步等待、读取已提交视图
 
-- 服务是单进程 Node + better-sqlite3 的**同步**事务：一个领取事务从到期清扫、选作业、
-  插回执到置 `claimed=1` 全程同步执行，事件循环不会在事务中间插入另一个 HTTP 请求的写操作；
-  `BEGIN IMMEDIATE` 语义由 better-sqlite3 事务 + 写语句保证。
-- 数据库层还有 `uq_claims_active_job` 部分唯一索引作为最后防线；20 路并发突发实测恰好产生
-  8 个回执、8 个不同作业，4 个 worker 各完成 3 个、无重复。
-- 多个 worker 进程不需要共享内存或锁，全部竞争经由服务与 SQLite 完成；服务也可以水平前置
-  多实例时则需把 SQLite 换成共享数据库（当前交付为单服务 + 多 worker 进程模型，符合题意）。
+服务可同机起 **两个（或更多）实例共用同一个 SQLite 文件**（WAL 多进程安全）：
+
+- **写操作（登记/请求/调级/撤回/领取/确认）**：`BEGIN IMMEDIATE` 事务。连接运行期
+  `busy_timeout=0`——争锁立即成败，随后由服务层做**有界异步退避重试**
+  （`WRITE_LOCK_WAIT_MS`，默认 9s）。等待写锁期间事件循环保持空闲，
+  因此**另一个实例持有写锁（哪怕 2 秒）时，本实例的健康检查与单条查询照常 <500ms 响应**；
+  锁释放后重试自动继续——等待中的写请求解锁后自行完成。
+- **单条状态查询（`GET /api/jobs/:id`、`/api/requests/:id`、`/api/claims/:id`）**：
+  组装 DTO 的全部 SELECT 包在**同一个 deferred 只读事务**里，始终基于**同一个已提交视图**
+  （WAL 快照），不会出现“需求已提交但队列行未提交”之类的混合快照；
+  每次查询开启新快照，能立刻读到**另一实例此前已确认的写入**；WAL 下读不阻塞写，
+  持写锁期间查询照常返回。列表与统计接口同样走只读快照。
+- **后台到期清扫**：单次 `BEGIN IMMEDIATE` 尝试（busy_timeout=0），另一实例持锁时
+  立即跳过本轮，绝不阻塞事件循环。
+- **同一作业最多一个有效回执**：`BEGIN IMMEDIATE` 把“选作业→插回执→置占用”串行化，
+  `uq_claims_active_job` 部分唯一索引作为最后防线；跨实例 16 路并发争领实测恰好
+  8 个回执、8 个不同作业（验证 D4）。
+- **领取顺序**：`pri=1`（紧急）优先，同级按 `seq`（登记顺序）升序——双实例交替领取
+  实测顺序为 u0,u1 → n0,n1,n2（验证 D3）。
 
 ### 4.4 回执期限、在途领取与到期接手
 
@@ -357,16 +397,26 @@ SQLite 打开参数：`journal_mode=WAL`、`synchronous=FULL`（进程被 `SIGKI
   原期限内 `complete`，服务端按回执自身期限判定。验证 A3 专门覆盖“撤回全部请求后在途领取仍完成”。
 - 到期有两道处理：后台 `SWEEP_INTERVAL_MS` 定时清扫；`claims/next` 与 `complete` 惰性到期。
   到期把回执置 `expired` 并释放 `dispatch.claimed`；原回执再确认得到 `409 claim_expired`
-  且状态不会因错误回滚而复活（到期标记在独立事务提交）。若作业仍被请求需要，
-  下一次 `claims/next` 会把它发给其他进程（新回执）；A4 用 1.2s TTL + 等待 1.7s 完整验证。
+  且状态不会因错误回滚而复活（到期标记在同一事务内提交，409 在事务返回后抛出）。
+  若作业仍被请求需要，下一次 `claims/next` 会把它发给其他进程（新回执）。
+- **确认请求若在等待写锁期间跨过原期限**：到期判定在获得写锁后才取时间，
+  因此在途确认会被判为到期并返回 `409 claim_expired`（验证 D5）。
+- **重复确认已完成回执**：事务内读到 `status='done'` 直接返回当前状态（幂等），
+  即使该确认请求曾在写锁外排队等待（验证 D5）。
 
-### 4.5 强制结束与故障恢复
+### 4.5 强制结束与故障恢复（含双实例）
 
 - 所有状态变更（请求变更、领取、完成、队列维护）都在单个 SQLite 事务内提交；
   `synchronous=FULL` + WAL 保证 `SIGKILL` 进程后已确认数据不丢。
+- **双实例场景**：强杀其中一个实例后，共享库不受损（WAL 崩溃恢复由 SQLite 自动完成），
+  存活实例保留全部已确认状态；在途领取的 `expiresAtEpochMs` **逐毫秒不变**，
+  可继续确认；短期限回执到期后由存活实例接手（验证 D6）。
+- **滚动重启**：新实例先起（同库），老实例后下线；新实例启动即读到全部已确认状态，
+  可立即接单/派工（验证 D7）。
 - 服务启动执行 `reconcile()`：① 把已过原期限的 active 回执置 expired（**不重算期限**）；
   ② 兜底把目标已完成的 active 请求置 done；③ 删除非法队列行并从
-  `jobs/job_deps/demand/claims` 全量重建 `dispatch`（聚合优先级、就绪、领取标记）。
+  `jobs/job_deps/demand/claims` 全量重建 `dispatch`。对账是写事务，
+  与在运行实例并发安全（写锁异步等待）。
 - 验证 B 阶段不是“重启同一进程”：脚本直接以 tsx loader 参数 spawn 真实服务进程
   （避免 tsx CLI 外壳再派生一层），记录 B1 PID → `kill -9` 并 `kill(pid,0)` 确认 `ESRCH`
   → 同库同端口启动 B2（断言 PID 不同）→ 校验 urgent 调级、leaf 完成、mid 在途回执
@@ -421,21 +471,29 @@ SEARCH dispatch USING COVERING INDEX idx_dispatch_pick (ready=? AND claimed=? AN
 │   ├── server.ts           # 服务入口：监听、定时清扫、SIGINT/SIGTERM 优雅关闭
 │   └── worker.ts           # 独立工作进程入口（循环领活→执行→确认）
 └── scripts/
-    ├── verify.ts           # 一键端到端验证（三阶段、59 断言、进程编排、结果落盘）
+    ├── verify.ts           # 一键端到端验证（四阶段、105 断言、进程编排、结果落盘）
     └── sample.ts           # 自带引导样例（自动起服务+3 worker）
 ```
 
-运行期数据（已在 `.gitignore`）：`data/verify/<时间戳>/`（验证库、日志、result.json）、
+运行期数据（已在 `.gitignore`）：`data/verify/<时间戳>/`（验证日志、result.json、复制回的验证库）、
 `data/sample/`（样例库）、`data/dispatch.db`（`npm start` 默认库）。
+验证期 SQLite 库实际位于 `os.tmpdir()` 下的临时目录（多实例 WAL 需要本机文件系统的共享内存），
+验证结束后复制回运行目录。
 
 ---
 
 ## 6. 给二次开发/评测的提示
 
 - 想调验证阈值或规模：`scripts/verify.ts` 中 `NOISE = 20_000`、各超时与 `SLOW_MS = 1000`；
-  阶段端口每次用空闲端口，库位于 `data/verify/<时间戳>/`，可重复运行互不影响。
+  阶段端口每次用空闲端口；库文件在本机临时目录（`os.tmpdir()`，保障多实例 WAL 共享内存可用），
+  结束后复制回 `data/verify/<时间戳>/`，可重复运行互不影响。
 - 想手动观察故障恢复：`npm start` 建链并领取一个长 TTL 回执后，用 `kill -9 <服务PID>`
   强杀，再 `npm start`（同 `DB_PATH`），调用 `GET /api/claims/:id` 可看到原 `expiresAtEpochMs` 不变。
+- 想手动观察双实例：`DB_PATH=/tmp/duo.db PORT=8787 npm start` 与
+  `DB_PATH=/tmp/duo.db PORT=8788 npm start` 各起一个（库须在本机文件系统），
+  对任一端口 `POST /api/debug/hold-lock -d '{"ms":2000}'` 持有写锁，
+  期间两个端口的 `GET /api/health`、`GET /api/jobs/:id` 都应立即返回，
+  而写请求会等待并在解锁后完成。
 - 服务只依赖 SQLite 单文件，备份/迁移只需复制 `*.db`（建议先停服务或使用 SQLite 备份 API）。
 - 本服务不做鉴权（定位为本地/可信网络内的派工内核）；`claimId` 是随机回执凭证，
   如需多租户/鉴权可在 `src/http.ts` 路由层加中间件，领域层无需改动。

@@ -75,21 +75,67 @@ CREATE TABLE IF NOT EXISTS dispatch (
   seq     INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_dispatch_pick ON dispatch(ready, claimed, pri, seq);
+
+-- 通用元信息表：调试写锁探针等内部记录。
+CREATE TABLE IF NOT EXISTS kv_meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) WITHOUT ROWID;
 `;
 
 export type Db = Database.Database;
 
-/** 打开（必要时创建）SQLite 数据库并应用持久性/并发相关 pragma 与 schema。 */
+/**
+ * 打开（必要时创建）SQLite 数据库并应用持久性/并发相关 pragma 与 schema。
+ * 同一文件可被同机多个服务实例同时打开（WAL 多进程安全，支持滚动重启）：
+ * - 启动期 busy_timeout=5000：建表/首次对账可以短暂等待对端实例的写锁；
+ * - 运行期 busy_timeout=0：写等待改由服务层做异步退避重试，
+ *   任何写锁竞争都不会阻塞本进程事件循环（健康检查/单条查询始终可用）。
+ */
 export function openDb(dbPath: string): Db {
   const absolute = resolve(dbPath);
   mkdirSync(dirname(absolute), { recursive: true });
   const db = new Database(absolute);
-  db.pragma('journal_mode = WAL');
-  db.pragma('synchronous = FULL'); // 强制 kill -9 后已确认事务不丢
-  db.pragma('foreign_keys = ON');
-  db.pragma('busy_timeout = 5000');
-  db.exec(SCHEMA_SQL);
+  try {
+    db.pragma('journal_mode = WAL');
+    db.pragma('synchronous = FULL'); // 强制 kill -9 后已确认事务不丢
+    db.pragma('foreign_keys = ON');
+    db.pragma('busy_timeout = 5000');
+    db.exec(SCHEMA_SQL);
+    db.pragma('busy_timeout = 0');
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      /* ignore */
+    }
+    throw new Error(
+      `无法以 WAL 多进程模式打开 SQLite 库 ${absolute}：${(err as Error).message}。\n` +
+        '多实例共用同一个 SQLite 文件依赖 WAL 的共享内存（mmap）与 POSIX 锁，' +
+        '需要本机文件系统（如本机磁盘/tmpfs）；NFS、Docker/桌面版宿主机共享挂载等不支持。\n' +
+        '请把 DB_PATH 指到本机文件系统（例如 /tmp 或本机数据盘）后重试。',
+      { cause: err },
+    );
+  }
   return db;
+}
+
+/**
+ * 打开一个轻量连接（不执行 schema 初始化），busy_timeout=0。
+ * 供调试写锁等短生命周期场景使用。
+ */
+export function openDbRaw(dbPath: string): Db {
+  const db = new Database(resolve(dbPath));
+  db.pragma('busy_timeout = 0');
+  return db;
+}
+
+/** 判断 better-sqlite3 抛出的是否为 SQLite 锁冲突（SQLITE_BUSY）。 */
+export function isSqliteBusy(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    ((err as { code?: unknown }).code === 'SQLITE_BUSY' || err.message.includes('database is locked'))
+  );
 }
 
 /** 以只读方式打开同一数据库（验证脚本用于 EXPLAIN QUERY PLAN 取证）。 */

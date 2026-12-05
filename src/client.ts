@@ -119,6 +119,11 @@ export class DispatchClient {
     return this.request('GET', `/api/debug/query-plan?priority=${priority}`);
   }
 
+  /** 调试用：让服务异步持有写锁 ms 毫秒（响应在锁释放后返回）。 */
+  holdLock(ms: number): Promise<{ ok: boolean; heldMs: number }> {
+    return this.request('POST', '/api/debug/hold-lock', { ms });
+  }
+
   /** 轮询直到断言成立或超时；用于验证脚本与样例。 */
   async waitFor(
     description: string,

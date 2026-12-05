@@ -9,6 +9,11 @@ export interface Config {
   sweepIntervalMs: number;
   /** HTTP 请求体上限（批量种子接口需要较大 body）。 */
   maxBodyBytes: number;
+  /**
+   * 写请求等待 SQLite 写锁的最长时间（毫秒）。多实例共用库时，
+   * 等待期间事件循环保持空闲（异步退避重试），超时仍未获锁则报错。
+   */
+  writeLockWaitMs: number;
 }
 
 function intEnv(name: string, fallback: number): number {
@@ -26,5 +31,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     claimTtlMs: intEnv('CLAIM_TTL_MS', 30_000),
     sweepIntervalMs: intEnv('SWEEP_INTERVAL_MS', 2_000),
     maxBodyBytes: intEnv('MAX_BODY_BYTES', 32 * 1024 * 1024),
+    writeLockWaitMs: intEnv('WRITE_LOCK_WAIT_MS', 9_000),
   };
 }

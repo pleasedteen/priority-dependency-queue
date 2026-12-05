@@ -3,22 +3,26 @@
  *   npm install && npm run verify
  *
  * 脚本会自动：
- *   1. 在 data/verify/<时间戳>/ 下为三个阶段各建一个独立 SQLite 库；
- *   2. 每个阶段启动一个真实的 `tsx src/server.ts` 服务子进程（独立端口）；
+ *   1. 在 data/verify/<时间戳>/ 下为四个阶段各建独立 SQLite 库（D 阶段为双实例共用一库）；
+ *   2. A/B/C 阶段各启动一个真实服务子进程，D 阶段启动两个服务子进程（不同端口、同一库文件）；
  *   3. A 阶段额外启动 4 个真实 worker 子进程竞争领活；
  *   4. 覆盖：20 路并发领取突发、多进程竞争、共享依赖的优先级传播/调级/撤回、
  *      回执到期失效与接手、已完成作业复用、SIGKILL 强杀后重启恢复（原到期时间不变）、
  *      2 万无关普通可领作业下三个热操作的耗时与 EXPLAIN QUERY PLAN 取证；
+ *      双实例：两个端口接单与竞争派工、单条查询的已提交视图一致性、
+ *      2 秒写锁下健康检查/单条查询 <500ms、写请求解锁后继续、
+ *      跨期在途确认返回到期、重复确认幂等、强杀一个实例后存活实例接管、滚动重启；
  *   5. 打印可读中文结果，全部通过退出码 0，否则 1；75s 全局硬超时退出 2。
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer as createNetServer, type AddressInfo } from 'node:net';
-import { createWriteStream, mkdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { DispatchClient, ClientHttpError } from '../src/client.js';
-import type { ClaimDto } from '../src/service.js';
+import type { ClaimDto, JobDto } from '../src/service.js';
 import { sleep } from '../src/util.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -34,6 +38,10 @@ const RUN_DIR = resolve(ROOT, 'data', 'verify', new Date().toISOString().replace
 mkdirSync(RUN_DIR, { recursive: true });
 const LOG_DIR = resolve(RUN_DIR, 'logs');
 mkdirSync(LOG_DIR, { recursive: true });
+// SQLite 数据库文件放在本机临时目录：多实例共用 WAL 需要真正的共享内存（mmap）与
+// POSIX 锁，部分挂载目录（如 Docker/桌面版的宿主机共享挂载）不支持；
+// 本机 tmpdir 一定是本机文件系统。验证结束后会把 .db 复制回 RUN_DIR 供检查。
+const DB_DIR = mkdtempSync(resolve(tmpdir(), 'map-dispatch-verify-'));
 
 const STARTED_AT = Date.now();
 const TRANSCRIPT: string[] = [];
@@ -628,6 +636,342 @@ async function phaseC(port: number, dbPath: string): Promise<void> {
   info('阶段 C 服务已优雅停止');
 }
 
+// ---------------------------------------------------------------- 阶段 D
+
+/** 计时探针：测量一次调用的耗时与返回值。 */
+async function probe<T>(fn: () => Promise<T>): Promise<{ ms: number; value: T }> {
+  const t0 = performance.now();
+  const value = await fn();
+  return { ms: performance.now() - t0, value };
+}
+
+async function phaseD(port1: number, port2: number, dbPath: string): Promise<void> {
+  section('阶段 D · 双实例共用 SQLite：双端口接单争领 / 写锁下读可用 / 强杀接管 / 滚动重启');
+  const env = { CLAIM_TTL_MS: '30000', SWEEP_INTERVAL_MS: '1000', WRITE_LOCK_WAIT_MS: '9000' };
+  const d1 = await startServer('D1', port1, dbPath, env);
+  const d2 = await startServer('D2', port2, dbPath, env);
+  info(`实例 D1 :${port1} 与 D2 :${port2} 共用同一 SQLite 库：${dbPath}`);
+  const P = 'D';
+  const a1 = d1.client;
+  const a2 = d2.client;
+
+  // ---- D1：两个端口都能接单；单条查询跨实例读到已确认写入；双端口竞争派工 ----
+  await a1.registerJob({ jobId: 'd-leaf', title: '双实例-底层' });
+  await a2.registerJob({ jobId: 'd-mid', title: '双实例-中层', dependencies: ['d-leaf'] });
+  await a1.registerJob({ jobId: 'd-top', title: '双实例-目标', dependencies: ['d-mid'] });
+  const reqD = (await a2.createRequest({ requestId: 'req-d', targetJobId: 'd-top', priority: 'urgent' })).request;
+  check(P, 'D1 两个端口都能接单（D1 登记作业、D2 创建紧急请求）',
+    reqD.status === 'active' && reqD.priority === 'urgent');
+
+  const leafViaD2 = (await a2.getJob('d-leaf')).job;
+  check(P, 'D1 D2 读到 D1 已确认写入：d-leaf 聚合 urgent 且可领',
+    leafViaD2.needed && leafViaD2.ready && leafViaD2.effectivePriority === 'urgent',
+    `needed=${leafViaD2.needed} ready=${leafViaD2.ready} priority=${leafViaD2.effectivePriority}`);
+  const reqViaD1 = (await a1.getRequest('req-d')).request;
+  check(P, 'D1 D1 读到 D2 已确认写入：req-d=active/urgent',
+    reqViaD1.status === 'active' && reqViaD1.priority === 'urgent');
+
+  const leafClaim = (await a1.claimNext({ workerId: 'chain-D1', ttlMs: 30_000 })).claim;
+  check(P, 'D1 D1 端口领取链底 d-leaf（urgent）', leafClaim?.jobId === 'd-leaf' && leafClaim.priority === 'urgent');
+  await a2.completeClaim(leafClaim!.claimId, 'chain-D1'); // 跨实例确认
+  const midClaim = (await a2.claimNext({ workerId: 'chain-D2', ttlMs: 30_000 })).claim;
+  check(P, 'D1 D2 端口领取被唤醒的中层 d-mid', midClaim?.jobId === 'd-mid');
+  await a1.completeClaim(midClaim!.claimId, 'chain-D2');
+  const topClaim = (await a1.claimNext({ workerId: 'chain-D1', ttlMs: 30_000 })).claim;
+  await a2.completeClaim(topClaim!.claimId, 'chain-D1');
+  const reqDDone = (await a2.getRequest('req-d')).request;
+  check(P, 'D1 双实例交替领完三层链（跨端口领取+确认），req-d=done',
+    topClaim?.jobId === 'd-top' && reqDDone.status === 'done');
+
+  // ---- D2：单条状态查询基于同一个已提交视图（并发写下不出现混合快照）----
+  const SNAP_N = 20;
+  for (let i = 0; i < SNAP_N; i += 1) {
+    await a2.registerJob({ jobId: `snap-${i}`, title: `快照探测 #${i}` });
+  }
+  const observed: JobDto[] = [];
+  let stopHammer = false;
+  const hammer = (async () => {
+    while (!stopHammer) {
+      for (let i = 0; i < SNAP_N; i += 1) {
+        try {
+          observed.push((await a1.getJob(`snap-${i}`)).job);
+        } catch {
+          /* 忽略瞬时错误 */
+        }
+      }
+    }
+  })();
+  for (let i = 0; i < SNAP_N; i += 1) {
+    await a2.createRequest({ requestId: `snap-req-${i}`, targetJobId: `snap-${i}`, priority: 'urgent' });
+  }
+  stopHammer = true;
+  await hammer;
+  // 对无前置作业：同一已提交视图里 needed ⟺ 有优先级 ⟺ 有需求条数 ⟺ ready。
+  const inconsistent = observed.filter(
+    (j) =>
+      j.needed !== (j.effectivePriority !== null) ||
+      j.needed !== (j.demandRequestCount > 0) ||
+      j.needed !== j.ready,
+  );
+  check(P, 'D2 并发写下单条查询始终基于同一已提交视图（needed/priority/demand/ready 不自相矛盾）',
+    inconsistent.length === 0, `观察 ${observed.length} 次快照，矛盾 ${inconsistent.length} 次`);
+  const sawBefore = observed.filter((j) => !j.needed).length;
+  const sawAfter = observed.filter((j) => j.needed).length;
+  check(P, 'D2 读侧跨提交观察到“前/后”两种已提交状态（确属实时读另一实例写入）',
+    sawBefore > 0 && sawAfter > 0, `提交前 ${sawBefore} 次 / 提交后 ${sawAfter} 次`);
+  for (let i = 0; i < SNAP_N; i += 1) await a1.withdraw(`snap-req-${i}`); // 排空队列
+  const snap0 = (await a2.getJob('snap-0')).job;
+  check(P, 'D2 快照探测请求全部撤回后作业出队', !snap0.needed && snap0.effectivePriority === null);
+
+  // ---- D3：领取生效顺序 = 紧急优先、同级按登记顺序（双实例交替领取）----
+  await a1.registerJob({ jobId: 'u-job-0', title: '顺序-紧急0' });
+  await a2.registerJob({ jobId: 'u-job-1', title: '顺序-紧急1' });
+  await a1.registerJob({ jobId: 'n-job-0', title: '顺序-普通0' });
+  await a2.registerJob({ jobId: 'n-job-1', title: '顺序-普通1' });
+  await a1.registerJob({ jobId: 'n-job-2', title: '顺序-普通2' });
+  await a2.createRequest({ requestId: 'req-u-0', targetJobId: 'u-job-0', priority: 'urgent' });
+  await a1.createRequest({ requestId: 'req-u-1', targetJobId: 'u-job-1', priority: 'urgent' });
+  await a2.createRequest({ requestId: 'req-n-0', targetJobId: 'n-job-0', priority: 'normal' });
+  await a1.createRequest({ requestId: 'req-n-1', targetJobId: 'n-job-1', priority: 'normal' });
+  await a2.createRequest({ requestId: 'req-n-2', targetJobId: 'n-job-2', priority: 'normal' });
+  const seqPlan = [
+    { client: a1, tag: 'D1', expect: 'u-job-0' },
+    { client: a2, tag: 'D2', expect: 'u-job-1' },
+    { client: a1, tag: 'D1', expect: 'n-job-0' },
+    { client: a2, tag: 'D2', expect: 'n-job-1' },
+    { client: a1, tag: 'D1', expect: 'n-job-2' },
+  ];
+  const seqClaims: ClaimDto[] = [];
+  const seqActual: string[] = [];
+  for (const step of seqPlan) {
+    const c = (await step.client.claimNext({ workerId: `seq-${step.tag}`, ttlMs: 30_000 })).claim;
+    seqActual.push(c ? `${step.tag}→${c.jobId}` : `${step.tag}→null`);
+    if (c) seqClaims.push(c);
+  }
+  const orderOk = seqClaims.length === 5 && seqClaims.every((c, i) => c.jobId === seqPlan[i].expect);
+  check(P, 'D3 双实例交替领取：紧急优先、同级按登记顺序（u0,u1→n0,n1,n2）', orderOk,
+    seqActual.join('  '));
+  for (let i = 0; i < seqClaims.length; i += 1) {
+    const other = seqPlan[i].tag === 'D1' ? a2 : a1; // 用另一端口确认
+    await other.completeClaim(seqClaims[i].claimId, 'seq-finisher');
+  }
+  const seqJobs = await Promise.all(['u-job-0', 'u-job-1', 'n-job-0', 'n-job-1', 'n-job-2'].map((id) => a2.getJob(id)));
+  check(P, 'D3 5 个顺序作业跨端口确认后全部 done', seqJobs.every((r) => r.job.status === 'done'));
+
+  // ---- D4：16 路并发跨双实例争领 8 个作业（每作业最多一个有效回执）----
+  await a1.registerJobsBatch(
+    Array.from({ length: 8 }, (_, i) => ({ jobId: `bf-job-${i}`, title: `双实例突发 #${i}` })),
+  );
+  await a2.createRequestsBatch(
+    Array.from({ length: 8 }, (_, i) => ({
+      requestId: `bf-req-${i}`,
+      targetJobId: `bf-job-${i}`,
+      priority: 'normal' as const,
+    })),
+  );
+  const burstRes = await timed('D4-burst', () =>
+    Promise.all(
+      Array.from({ length: 16 }, (_, i) =>
+        (i % 2 === 0 ? a1 : a2).claimNext({ workerId: `bf-w${i}`, ttlMs: 30_000 }),
+      ),
+    ),
+  );
+  const bfClaims = burstRes.value.map((r) => r.claim).filter((c): c is ClaimDto => c !== null);
+  check(P, 'D4 16 路并发跨双实例争领 8 个作业 → 恰好 8 个回执', bfClaims.length === 8,
+    `成功 ${bfClaims.length}，空响应 ${16 - bfClaims.length}，总耗时 ${burstRes.ms.toFixed(1)}ms`);
+  check(P, 'D4 每作业最多一个有效回执（jobId 去重=8）', new Set(bfClaims.map((c) => c.jobId)).size === 8);
+  check(P, 'D4 回执 ID 全局唯一', new Set(bfClaims.map((c) => c.claimId)).size === 8);
+  let crossVisible = true;
+  for (const c of bfClaims) {
+    const j = (await a2.getJob(c.jobId)).job; // 用另一实例的单条查询核对
+    if (j.activeClaim?.claimId !== c.claimId || j.activeClaim.status !== 'active') crossVisible = false;
+  }
+  check(P, 'D4 另一实例单条查询可见在途回执且一一对应', crossVisible);
+  for (const c of bfClaims) await a1.completeClaim(c.claimId, 'bf-fin');
+
+  // ---- D5：2 秒写锁下的读可用性 / 写等待续行 / 跨期确认到期 / 重复确认幂等 ----
+  await a1.registerJob({ jobId: 'idem-job', title: '幂等确认作业' });
+  await a2.createRequest({ requestId: 'req-idem', targetJobId: 'idem-job', priority: 'normal' });
+  const idemClaim = (await a1.claimNext({ workerId: 'idem-w', ttlMs: 30_000 })).claim!;
+  const idemDone = await a2.completeClaim(idemClaim.claimId, 'idem-w'); // 合法完成（D1 领、D2 确认）
+  check(P, 'D5 回执跨实例领取/确认完成（幂等测试的已完成对象）', idemDone.claim.status === 'done');
+
+  await a1.registerJob({ jobId: 'ttl-job', title: '锁期间跨期作业' });
+  await a2.createRequest({ requestId: 'req-ttl', targetJobId: 'ttl-job', priority: 'urgent' });
+  const ttlClaim = (await a2.claimNext({ workerId: 'ttl-w', ttlMs: 1000 })).claim!;
+  check(P, 'D5 短期限在途回执签发（ttl=1000ms）', ttlClaim.jobId === 'ttl-job');
+
+  // D1 异步持有 2 秒写锁（若与定时清扫等写者碰撞则等其收尾后重试）
+  let holdPromise: Promise<{ ok: boolean; heldMs: number }> | null = null;
+  for (let attempt = 0; attempt < 5 && holdPromise === null; attempt += 1) {
+    const p = a1.holdLock(2000);
+    const outcome = await Promise.race([
+      p.then(
+        () => 'done' as const,
+        () => 'busy' as const,
+      ),
+      a1.waitFor('D1 写锁已获取', () => d1.proc.logs.some((l) => l.includes('已获取写锁')), {
+        timeoutMs: 3000,
+        intervalMs: 25,
+      }).then(
+        () => 'acquired' as const,
+        () => 'timeout' as const,
+      ),
+    ]);
+    if (outcome === 'acquired') {
+      holdPromise = p;
+    } else {
+      await p.then(() => undefined, () => undefined); // 等本次尝试收尾，避免重试相撞
+      await sleep(150);
+    }
+  }
+  if (!holdPromise) throw new Error('无法获取调试写锁');
+
+  // 持锁期间：健康检查与单条状态查询（两个实例）都必须 <500ms。
+  const h1 = await probe(() => a1.health());
+  const h2 = await probe(() => a2.health());
+  check(P, 'D5 持 2s 写锁期间两实例健康检查均 <500ms', h1.ms < 500 && h2.ms < 500 && h1.value.ok && h2.value.ok,
+    `D1=${h1.ms.toFixed(0)}ms D2=${h2.ms.toFixed(0)}ms`);
+  const g1 = await probe(() => a1.getJob('ttl-job'));
+  const g2 = await probe(() => a2.getClaim(ttlClaim.claimId));
+  check(P, 'D5 持 2s 写锁期间两实例单条状态查询均 <500ms', g1.ms < 500 && g2.ms < 500,
+    `job=${g1.ms.toFixed(0)}ms claim=${g2.ms.toFixed(0)}ms`);
+  check(P, 'D5 持锁期间查询仍基于已提交视图（在途回执可见且一致）',
+    g1.value.job.activeClaim?.claimId === ttlClaim.claimId && g2.value.claim.status === 'active');
+
+  // 持锁期间发起三个写请求（不等待）：它们应进入异步等待，解锁后自行继续。
+  const wJobP = probe(() => a2.registerJob({ jobId: 'lock-wait-job', title: '锁等待写入作业' }));
+  const wLateP = probe(() =>
+    a1.completeClaim(ttlClaim.claimId, 'ttl-w').then(
+      (r) => ({ ok: true as const, r }),
+      (e: unknown) => ({ ok: false as const, e }),
+    ),
+  );
+  const wDupP = probe(() => a2.completeClaim(idemClaim.claimId, 'idem-w'));
+  await sleep(150); // 确认三个写请求确实在锁释放前不会完成
+  const hold = await holdPromise;
+  check(P, 'D5 调试写锁按约持有并释放', hold.heldMs >= 1900 && hold.heldMs < 6000, `held=${hold.heldMs}ms`);
+
+  const wJob = await wJobP;
+  check(P, 'D5 等待中的写请求解锁后自行继续并成功', wJob.ms > 1000 && wJob.value.job.id === 'lock-wait-job',
+    `等待 ${wJob.ms.toFixed(0)}ms 后完成登记`);
+  const lockWaitViaD1 = (await a1.getJob('lock-wait-job')).job;
+  check(P, 'D5 解锁后另一实例立即可读到该写入', lockWaitViaD1.id === 'lock-wait-job');
+
+  const wLate = await wLateP;
+  const lateErr = wLate.value.ok ? null : (wLate.value.e as ClientHttpError);
+  check(P, 'D5 跨过原期限的在途确认返回到期（409 claim_expired）',
+    !wLate.value.ok && lateErr?.status === 409 && lateErr.code === 'claim_expired',
+    lateErr ? `${lateErr.status}/${lateErr.code}，等待 ${wLate.ms.toFixed(0)}ms` : '未报错');
+  const ttlAfter = (await a2.getClaim(ttlClaim.claimId)).claim;
+  check(P, 'D5 到期标记已随事务提交（409 不回滚 expired 状态）', ttlAfter.status === 'expired');
+
+  const wDup = await wDupP;
+  check(P, 'D5 已合法完成的重复确认保持幂等（等待解锁后仍返回 done）',
+    wDup.ms > 1000 && wDup.value.claim.status === 'done' && wDup.value.claim.completedAt === idemDone.claim.completedAt,
+    `等待 ${wDup.ms.toFixed(0)}ms，completedAt 一致=${wDup.value.claim.completedAt === idemDone.claim.completedAt}`);
+
+  const take = (await a1.claimNext({ workerId: 'ttl-w2', ttlMs: 30_000 })).claim;
+  check(P, 'D5 到期作业仍有需求 → 其他实例接手（签发新回执）',
+    !!take && take.jobId === 'ttl-job' && take.claimId !== ttlClaim.claimId);
+  await a2.completeClaim(take!.claimId, 'ttl-w2');
+  const reqTtl = (await a1.getRequest('req-ttl')).request;
+  check(P, 'D5 接手确认后 req-ttl=done', reqTtl.status === 'done');
+
+  // ---- D6：强杀一个实例，存活实例保留已确认状态与原领取期限，继续确认/到期接手 ----
+  await a1.registerJob({ jobId: 'k-leaf', title: '强杀-底层' });
+  await a1.registerJob({ jobId: 'k-mid', title: '强杀-中层', dependencies: ['k-leaf'] });
+  await a1.registerJob({ jobId: 'k-top', title: '强杀-目标', dependencies: ['k-mid'] });
+  await a2.createRequest({ requestId: 'req-k', targetJobId: 'k-top', priority: 'urgent' });
+  const k0 = (await a2.claimNext({ workerId: 'k-w', ttlMs: 30_000 })).claim!;
+  await a1.completeClaim(k0.claimId, 'k-w'); // k-leaf 已确认完成
+  const mClaim = (await a2.claimNext({ workerId: 'k-w', ttlMs: 30_000 })).claim!; // k-mid 在途
+  const mExpires = mClaim.expiresAtEpochMs;
+  await a1.registerJob({ jobId: 'k-ttl-job', title: '强杀-到期接手作业' });
+  await a2.createRequest({ requestId: 'req-k-ttl', targetJobId: 'k-ttl-job', priority: 'urgent' });
+  const k2 = (await a2.claimNext({ workerId: 'k-w', ttlMs: 1200 })).claim!; // 短期限在途
+  check(P, 'D6 强杀前：k-mid（30s）与 k-ttl-job（1.2s）均由 D2 领取在途',
+    mClaim.jobId === 'k-mid' && k2.jobId === 'k-ttl-job');
+
+  emit('   —— 对实例 D2 发送 SIGKILL（模拟单实例崩溃；D1 应不受影响）——');
+  const d2Pid = d2.proc.child.pid;
+  const exitInfo = await killHard(d2.proc);
+  check(P, 'D6 实例 D2 已被 SIGKILL 强制结束', exitInfo.signal === 'SIGKILL',
+    `pid=${d2Pid} signal=${exitInfo.signal}`);
+  let pidDead = false;
+  try {
+    process.kill(d2Pid ?? -1, 0);
+  } catch (err) {
+    pidDead = (err as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+  check(P, 'D6 被强杀实例 PID 已不存在', pidDead, `pid=${d2Pid}`);
+
+  const hAlive = await probe(() => a1.health());
+  check(P, 'D6 存活实例 D1 健康检查正常（单实例崩溃不拖垮共享库）', hAlive.ms < 500 && hAlive.value.ok,
+    `${hAlive.ms.toFixed(0)}ms`);
+
+  const mAfter = (await a1.getClaim(mClaim.claimId)).claim;
+  check(P, 'D6 存活实例保留在途领取（status=active）', mAfter.status === 'active', `status=${mAfter.status}`);
+  check(P, 'D6 原领取期限逐毫秒保留（未被崩溃/接管重置）', mAfter.expiresAtEpochMs === mExpires,
+    `原=${mExpires} 现=${mAfter.expiresAtEpochMs}`);
+  const mJob = (await a1.getJob('k-mid')).job;
+  check(P, 'D6 作业视图中的唯一有效回执与崩溃前一致', mJob.activeClaim?.claimId === mClaim.claimId);
+
+  const mDone = await a1.completeClaim(mClaim.claimId, 'k-w');
+  check(P, 'D6 存活实例继续确认在途回执 → done', mDone.claim.status === 'done');
+
+  const kTop = (await a1.claimNext({ workerId: 'k-w2', ttlMs: 30_000 })).claim;
+  check(P, 'D6 下游 k-top 被唤醒并由存活实例领取', kTop?.jobId === 'k-top');
+  await a1.completeClaim(kTop!.claimId, 'k-w2');
+
+  const waitK2 = k2.expiresAtEpochMs - Date.now() + 300;
+  if (waitK2 > 0) await sleep(waitK2); // 等短期限回执过原期限
+  const k2Take = (await a1.claimNext({ workerId: 'k-w3', ttlMs: 30_000 })).claim;
+  check(P, 'D6 短期限回执到期后由存活实例接手（新回执）',
+    !!k2Take && k2Take.jobId === 'k-ttl-job' && k2Take.claimId !== k2.claimId,
+    `新回执=${k2Take?.claimId ?? 'null'}`);
+  const k2After = (await a1.getClaim(k2.claimId)).claim;
+  check(P, 'D6 被强杀实例留下的短期限回执已 expired', k2After.status === 'expired');
+  await a1.completeClaim(k2Take!.claimId, 'k-w3');
+  const reqK = (await a1.getRequest('req-k')).request;
+  const reqKTtl = (await a1.getRequest('req-k-ttl')).request;
+  check(P, 'D6 强杀后全链路完成：req-k 与 req-k-ttl 均 done',
+    reqK.status === 'done' && reqKTtl.status === 'done');
+
+  // ---- D7：滚动重启被强杀的实例；老实例下线后新实例独立支撑 ----
+  const d2b = await startServer('D2b', port2, dbPath, env);
+  check(P, 'D7 同库同端口滚动重启新实例（PID 与被强杀实例不同）', d2b.proc.child.pid !== d2Pid,
+    `旧 pid=${d2Pid} → 新 pid=${d2b.proc.child.pid}`);
+  info(d2b.reconcileLine);
+  const a2b = d2b.client;
+  const reqKViaNew = (await a2b.getRequest('req-k')).request;
+  const mViaNew = (await a2b.getClaim(mClaim.claimId)).claim;
+  check(P, 'D7 新实例读到全部已确认状态（req-k=done、k-mid 回执=done）',
+    reqKViaNew.status === 'done' && mViaNew.status === 'done' && mViaNew.expiresAtEpochMs === mExpires);
+
+  await a2b.registerJob({ jobId: 'roll-job', title: '滚动重启后作业' });
+  await a1.createRequest({ requestId: 'req-roll', targetJobId: 'roll-job', priority: 'urgent' });
+  const rollClaim = (await a2b.claimNext({ workerId: 'roll-w', ttlMs: 30_000 })).claim;
+  check(P, 'D7 重启后两个端口都能接单与派工', rollClaim?.jobId === 'roll-job');
+  await a1.completeClaim(rollClaim!.claimId, 'roll-w');
+  const reqRoll = (await a2b.getRequest('req-roll')).request;
+  check(P, 'D7 滚动重启后业务闭环：req-roll=done', reqRoll.status === 'done');
+
+  await stopGracefully(d1.proc, 5000);
+  info('老实例 D1 已优雅下线（滚动重启的另一侧）');
+  const soloHealth = await a2b.health();
+  check(P, 'D7 老实例下线后新实例健康检查正常', soloHealth.ok === true);
+  await a2b.registerJob({ jobId: 'solo-job', title: '单实例支撑作业' });
+  await a2b.createRequest({ requestId: 'req-solo', targetJobId: 'solo-job', priority: 'normal' });
+  const soloClaim = (await a2b.claimNext({ workerId: 'solo-w', ttlMs: 30_000 })).claim;
+  await a2b.completeClaim(soloClaim!.claimId, 'solo-w');
+  const reqSolo = (await a2b.getRequest('req-solo')).request;
+  check(P, 'D7 老实例下线后新实例独立接单/派工/确认', soloClaim?.jobId === 'solo-job' && reqSolo.status === 'done');
+
+  await stopGracefully(d2b.proc, 5000);
+  info('阶段 D 服务已全部停止');
+}
+
 // ---------------------------------------------------------------- 主流程
 
 async function main(): Promise<number> {
@@ -635,7 +979,9 @@ async function main(): Promise<number> {
   emit(' 地图发布派工服务 · 一键端到端验证（TypeScript + Node.js + SQLite）');
   emit(` 开始时间: ${new Date().toISOString()}`);
   emit(` 运行目录: ${RUN_DIR}`);
+  emit(` 数据库目录: ${DB_DIR}（本机临时目录，保障多实例 WAL 共享内存可用；结束后复制回运行目录）`);
   emit(' 覆盖: 并发领取 / 多进程竞争 / 共享依赖调级与撤回 / 到期接手 / SIGKILL 恢复 / 2 万作业性能');
+  emit('       双实例共用 SQLite：双端口接单争领 / 已提交视图一致 / 写锁下读可用 / 强杀接管 / 滚动重启');
   emit('======================================================================');
 
   const hardTimer = setTimeout(() => {
@@ -647,12 +993,26 @@ async function main(): Promise<number> {
     const portA = await getFreePort();
     const portB = await getFreePort();
     const portC = await getFreePort();
-    await phaseA(portA, resolve(RUN_DIR, 'func.db'));
-    await phaseB(portB, resolve(RUN_DIR, 'crash.db'));
-    await phaseC(portC, resolve(RUN_DIR, 'perf.db'));
+    const portD1 = await getFreePort();
+    const portD2 = await getFreePort();
+    await phaseA(portA, resolve(DB_DIR, 'func.db'));
+    await phaseB(portB, resolve(DB_DIR, 'crash.db'));
+    await phaseC(portC, resolve(DB_DIR, 'perf.db'));
+    await phaseD(portD1, portD2, resolve(DB_DIR, 'shared.db'));
   } finally {
     clearTimeout(hardTimer);
     await cleanupAll();
+    // 把各阶段数据库复制回运行目录，便于事后检查（尽力而为，不影响判定）。
+    for (const name of ['func.db', 'crash.db', 'perf.db', 'shared.db']) {
+      for (const suffix of ['', '-wal', '-shm']) {
+        const src = resolve(DB_DIR, name + suffix);
+        try {
+          if (existsSync(src)) copyFileSync(src, resolve(RUN_DIR, name + suffix));
+        } catch {
+          /* 忽略复制失败 */
+        }
+      }
+    }
   }
 
   const elapsedSec = (Date.now() - STARTED_AT) / 1000;
@@ -683,8 +1043,9 @@ async function main(): Promise<number> {
 
   if (result.ok) {
     emit('');
-    emit(' 🎉 全部验证通过：并发领取、共享依赖调级/撤回、到期接手、故障恢复与 2 万作业性能均符合预期。');
-    emit(`    证据与数据库保留在: ${RUN_DIR}（含 result.json / verify.log / 三个 .db）`);
+    emit(' 🎉 全部验证通过：并发领取、共享依赖调级/撤回、到期接手、故障恢复、2 万作业性能，');
+    emit('    以及双实例共用 SQLite 的争领、写锁下读可用、强杀接管与滚动重启均符合预期。');
+    emit(`    证据与数据库保留在: ${RUN_DIR}（含 result.json / verify.log / 四个 .db）`);
     return 0;
   }
   emit('');

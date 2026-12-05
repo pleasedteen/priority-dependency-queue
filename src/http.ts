@@ -69,35 +69,39 @@ function compileRoutes(service: DispatchService): Route[] {
     priority: query.get('priority') === 'normal' ? 'normal' : 'urgent',
     plan: service.queryPlan(query.get('priority') === 'normal' ? 'normal' : 'urgent'),
   }));
+  // 调试用：异步持有写锁 ms 毫秒（验证多实例下“持锁期间读可用、写等待后继续”）。
+  add('POST', '/api/debug/hold-lock', ({ body }) =>
+    service.holdWriteLock((body as Record<string, unknown> | null)?.ms),
+  );
 
-  add('POST', '/api/jobs', ({ body }) => ({ job: service.registerJob(body) }));
+  add('POST', '/api/jobs', async ({ body }) => ({ job: await service.registerJob(body) }));
   add('POST', '/api/jobs/batch', ({ body }) => service.registerJobsBatch(body));
   add('GET', '/api/jobs', ({ query }) => service.listJobs({
     status: query.get('status'), limit: query.get('limit'), offset: query.get('offset'),
   }));
   add('GET', '/api/jobs/:id', ({ params }) => ({ job: service.getJob(params.id) }));
 
-  add('POST', '/api/requests', ({ body }) => ({ request: service.createRequest(body) }));
+  add('POST', '/api/requests', async ({ body }) => ({ request: await service.createRequest(body) }));
   add('POST', '/api/requests/batch', ({ body }) => service.createRequestsBatch(body));
   add('GET', '/api/requests', ({ query }) => service.listRequests({
     status: query.get('status'), priority: query.get('priority'),
     limit: query.get('limit'), offset: query.get('offset'),
   }));
   add('GET', '/api/requests/:id', ({ params }) => ({ request: service.getRequest(params.id) }));
-  add('POST', '/api/requests/:id/priority', ({ params, body }) => ({
-    request: service.setRequestPriority(params.id, (body as Record<string, unknown> | null)?.priority),
+  add('POST', '/api/requests/:id/priority', async ({ params, body }) => ({
+    request: await service.setRequestPriority(params.id, (body as Record<string, unknown> | null)?.priority),
   }));
-  add('POST', '/api/requests/:id/withdraw', ({ params }) => ({
-    request: service.withdrawRequest(params.id),
+  add('POST', '/api/requests/:id/withdraw', async ({ params }) => ({
+    request: await service.withdrawRequest(params.id),
   }));
 
-  add('POST', '/api/claims/next', ({ body }) => ({ claim: service.claimNext(body) }));
+  add('POST', '/api/claims/next', async ({ body }) => ({ claim: await service.claimNext(body) }));
   add('GET', '/api/claims', ({ query }) => service.listClaims({
     jobId: query.get('jobId'), status: query.get('status'), limit: query.get('limit'),
   }));
   add('GET', '/api/claims/:id', ({ params }) => ({ claim: service.getClaim(params.id) }));
-  add('POST', '/api/claims/:id/complete', ({ params, body }) => ({
-    claim: service.completeClaim(params.id, (body as Record<string, unknown> | null)?.workerId),
+  add('POST', '/api/claims/:id/complete', async ({ params, body }) => ({
+    claim: await service.completeClaim(params.id, (body as Record<string, unknown> | null)?.workerId),
   }));
 
   return routes;

@@ -1,7 +1,8 @@
 import type { Db } from './db.js';
+import { isSqliteBusy, openDbRaw } from './db.js';
 import type { Config } from './config.js';
 import { conflict, notFound, badRequest } from './errors.js';
-import { newId, normalizeClientId, nowMs, requireString, toIso } from './util.js';
+import { newId, normalizeClientId, nowMs, requireString, sleep, toIso } from './util.js';
 
 export type Priority = 'normal' | 'urgent';
 export type JobStatus = 'pending' | 'done';
@@ -127,57 +128,85 @@ function parsePriority(value: unknown): Priority {
 }
 
 /**
- * 派工服务：所有写操作都是 better-sqlite3 同步事务，
- * Node 事件循环不会在事务中途插入另一个请求的写操作，
- * 配合 claims 上的部分唯一索引，保证同一作业最多一个有效领取。
+ * 派工服务。同机可起多个实例共用同一个 SQLite 文件（WAL 多进程安全，支持滚动重启）：
+ * - 写操作：BEGIN IMMEDIATE 事务（连接 busy_timeout=0，争锁立即成败）+ 有界异步退避重试。
+ *   等待写锁期间事件循环保持空闲——健康检查与单条查询照常快速响应；
+ *   锁释放后等待中的写请求由重试自动继续。
+ * - 单条状态查询：全部 SELECT 包在一个 deferred 只读事务里，始终基于同一个已提交视图；
+ *   WAL 下读不阻塞写，且新快照能立刻读到另一实例此前已确认的写入。
+ * - claims 上的部分唯一索引仍是“同一作业最多一个有效领取”的最后防线。
  */
 export class DispatchService {
   constructor(private readonly db: Db, private readonly config: Config) {}
 
-  private tx<T>(fn: () => T): T {
-    return this.db.transaction(fn)();
+  /**
+   * 写事务：BEGIN IMMEDIATE 立即争锁，失败（SQLITE_BUSY）则在期限内异步退避重试。
+   * 重试的 await 间隙事件循环可处理其他请求，因此本进程不会因等待写锁而失联。
+   */
+  private async writeTx<T>(fn: () => T): Promise<T> {
+    const deadline = nowMs() + this.config.writeLockWaitMs;
+    let attempt = 0;
+    for (;;) {
+      try {
+        return this.db.transaction(fn).immediate();
+      } catch (err) {
+        if (!isSqliteBusy(err) || nowMs() >= deadline) throw err;
+        attempt += 1;
+        const base = Math.min(5 * 2 ** Math.min(attempt, 5), 120);
+        await sleep(base + Math.floor(Math.random() * base));
+      }
+    }
+  }
+
+  /** 只读事务：deferred 快照，事务内所有 SELECT 看到同一个已提交视图。 */
+  private readTx<T>(fn: () => T): T {
+    return this.db.transaction(fn).deferred();
   }
 
   // ---------------------------------------------------------------- 基础查询
 
   health(): { ok: true; time: string; db: string } {
+    // 真实读一次已提交快照：WAL 下即使另一实例持有写锁，读也不会被阻塞。
+    this.db.prepare('SELECT 1 AS one FROM jobs LIMIT 1').get();
     return { ok: true, time: new Date().toISOString(), db: this.config.dbPath };
   }
 
   stats(): StatsDto {
-    const get = <T>(sql: string, ...params: unknown[]): T =>
-      this.db.prepare(sql).get(...params) as T;
-    return {
-      jobs: get<StatsDto['jobs']>(
-        `SELECT COUNT(*) AS total,
-                COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0) AS pending,
-                COALESCE(SUM(CASE WHEN status='done' THEN 1 ELSE 0 END), 0) AS done FROM jobs`,
-      ),
-      requests: get<StatsDto['requests']>(
-        `SELECT COUNT(*) AS total,
-                COALESCE(SUM(CASE WHEN status='active' THEN 1 ELSE 0 END), 0) AS active,
-                COALESCE(SUM(CASE WHEN status='done' THEN 1 ELSE 0 END), 0) AS done,
-                COALESCE(SUM(CASE WHEN status='withdrawn' THEN 1 ELSE 0 END), 0) AS withdrawn,
-                COALESCE(SUM(CASE WHEN status='active' AND pri=1 THEN 1 ELSE 0 END), 0) AS activeUrgent,
-                COALESCE(SUM(CASE WHEN status='active' AND pri=0 THEN 1 ELSE 0 END), 0) AS activeNormal
-         FROM requests`,
-      ),
-      claims: get<StatsDto['claims']>(
-        `SELECT COUNT(*) AS total,
-                COALESCE(SUM(CASE WHEN status='active' THEN 1 ELSE 0 END), 0) AS active,
-                COALESCE(SUM(CASE WHEN status='done' THEN 1 ELSE 0 END), 0) AS done,
-                COALESCE(SUM(CASE WHEN status='expired' THEN 1 ELSE 0 END), 0) AS expired
-         FROM claims`,
-      ),
-      dispatch: get<StatsDto['dispatch']>(
-        `SELECT
-           COALESCE(SUM(CASE WHEN ready=1 AND claimed=0 AND pri=1 THEN 1 ELSE 0 END), 0) AS readyUrgentFree,
-           COALESCE(SUM(CASE WHEN ready=1 AND claimed=0 AND pri=0 THEN 1 ELSE 0 END), 0) AS readyNormalFree,
-           COALESCE(SUM(CASE WHEN ready=1 AND claimed=1 THEN 1 ELSE 0 END), 0) AS readyClaimed,
-           COALESCE(SUM(CASE WHEN ready=0 THEN 1 ELSE 0 END), 0) AS blocked
-         FROM dispatch`,
-      ),
-    };
+    return this.readTx(() => {
+      const get = <T>(sql: string, ...params: unknown[]): T =>
+        this.db.prepare(sql).get(...params) as T;
+      return {
+        jobs: get<StatsDto['jobs']>(
+          `SELECT COUNT(*) AS total,
+                  COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0) AS pending,
+                  COALESCE(SUM(CASE WHEN status='done' THEN 1 ELSE 0 END), 0) AS done FROM jobs`,
+        ),
+        requests: get<StatsDto['requests']>(
+          `SELECT COUNT(*) AS total,
+                  COALESCE(SUM(CASE WHEN status='active' THEN 1 ELSE 0 END), 0) AS active,
+                  COALESCE(SUM(CASE WHEN status='done' THEN 1 ELSE 0 END), 0) AS done,
+                  COALESCE(SUM(CASE WHEN status='withdrawn' THEN 1 ELSE 0 END), 0) AS withdrawn,
+                  COALESCE(SUM(CASE WHEN status='active' AND pri=1 THEN 1 ELSE 0 END), 0) AS activeUrgent,
+                  COALESCE(SUM(CASE WHEN status='active' AND pri=0 THEN 1 ELSE 0 END), 0) AS activeNormal
+           FROM requests`,
+        ),
+        claims: get<StatsDto['claims']>(
+          `SELECT COUNT(*) AS total,
+                  COALESCE(SUM(CASE WHEN status='active' THEN 1 ELSE 0 END), 0) AS active,
+                  COALESCE(SUM(CASE WHEN status='done' THEN 1 ELSE 0 END), 0) AS done,
+                  COALESCE(SUM(CASE WHEN status='expired' THEN 1 ELSE 0 END), 0) AS expired
+           FROM claims`,
+        ),
+        dispatch: get<StatsDto['dispatch']>(
+          `SELECT
+             COALESCE(SUM(CASE WHEN ready=1 AND claimed=0 AND pri=1 THEN 1 ELSE 0 END), 0) AS readyUrgentFree,
+             COALESCE(SUM(CASE WHEN ready=1 AND claimed=0 AND pri=0 THEN 1 ELSE 0 END), 0) AS readyNormalFree,
+             COALESCE(SUM(CASE WHEN ready=1 AND claimed=1 THEN 1 ELSE 0 END), 0) AS readyClaimed,
+             COALESCE(SUM(CASE WHEN ready=0 THEN 1 ELSE 0 END), 0) AS blocked
+           FROM dispatch`,
+        ),
+      };
+    });
   }
 
   /** 领取下一项所使用的 SQL 执行计划（验证脚本/性能说明取证用）。 */
@@ -196,9 +225,10 @@ export class DispatchService {
    * 2. 兜底把目标已完成的 active 请求置为 done；
    * 3. 从 jobs/job_deps/demand/claims 全量重建 dispatch 物化队列。
    * 2 万行级别的重建只在启动时发生，不属于三个被测量的热操作。
+   * 多实例滚动重启时与在运行实例并发安全（写锁异步等待）。
    */
-  reconcile(): { expiredClaims: number; dispatchRows: number } {
-    return this.tx(() => {
+  reconcile(): Promise<{ expiredClaims: number; dispatchRows: number }> {
+    return this.writeTx(() => {
       const expiredClaims = this.expireDueClaims(nowMs()).length;
       this.db
         .prepare(
@@ -242,26 +272,79 @@ export class DispatchService {
     });
   }
 
-  /** 后台定时清扫：到期回执立即失效并释放队列占用标记。 */
+  /**
+   * 后台定时清扫：单次尝试（连接 busy_timeout=0），到期回执立即失效并释放队列占用标记。
+   * 另一实例（或调试写锁）持有写锁时抛 SQLITE_BUSY——由调用方跳过本轮，绝不阻塞事件循环。
+   */
   sweepExpired(): number {
-    return this.tx(() => this.expireDueClaims(nowMs()).length);
+    return this.db.transaction(() => this.expireDueClaims(nowMs()).length).immediate();
+  }
+
+  /**
+   * 调试用：在独立连接上 BEGIN IMMEDIATE 获取写锁并异步持有 ms 毫秒（真实写入一条探针记录）。
+   * 持有期间本实例事件循环不阻塞：健康检查/单条查询仍读已提交快照；
+   * 两个实例的写请求都会进入异步等待，锁释放后自行继续。
+   */
+  async holdWriteLock(rawMs: unknown): Promise<{ ok: true; heldMs: number }> {
+    const n = Number(rawMs);
+    if (!Number.isFinite(n) || n <= 0) throw badRequest('ms 必须是正数（毫秒）');
+    const ms = Math.min(Math.floor(n), 10_000);
+    const db = openDbRaw(this.config.dbPath);
+    try {
+      db.exec('BEGIN IMMEDIATE');
+    } catch (err) {
+      try {
+        db.close();
+      } catch {
+        /* ignore */
+      }
+      throw conflict('write_lock_busy', '当前已有其他写事务进行，请稍后再试', {
+        reason: (err as Error).message,
+      });
+    }
+    const startedAt = nowMs();
+    console.log(`[debug] 已获取写锁，将持有 ${ms}ms（期间健康检查/单条查询仍读已提交快照）`);
+    try {
+      db.prepare(
+        `INSERT INTO kv_meta(key, value) VALUES('write_lock_probe', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      ).run(new Date().toISOString());
+      await sleep(ms);
+      db.exec('COMMIT');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        /* ignore */
+      }
+      throw err;
+    } finally {
+      try {
+        db.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    const heldMs = nowMs() - startedAt;
+    console.log(`[debug] 写锁已释放，实际持有 ${heldMs}ms`);
+    return { ok: true, heldMs };
   }
 
   // ---------------------------------------------------------------- 作业登记
 
-  registerJob(raw: unknown): JobDto {
+  async registerJob(raw: unknown): Promise<JobDto> {
     const input = asRecord(raw);
-    const id = this.tx(() => this.insertJob(input).id);
+    const id = await this.writeTx(() => this.insertJob(input).id);
     return this.getJob(id);
   }
 
-  registerJobsBatch(raw: unknown): { count: number; jobs: JobDto[] } {
+  async registerJobsBatch(raw: unknown): Promise<{ count: number; jobs: JobDto[] }> {
     const input = asRecord(raw);
     const items = input.jobs;
     if (!Array.isArray(items)) throw badRequest('请求体必须包含 jobs 数组');
     if (items.length === 0) throw badRequest('jobs 不能为空');
     if (items.length > 50_000) throw badRequest('单批最多登记 50000 个作业');
-    return this.tx(() => {
+    return this.writeTx(() => {
       const rows = items.map((item) => this.insertJob(asRecord(item)));
       return { count: rows.length, jobs: rows.map((r) => this.jobDto(r.id)) };
     });
@@ -297,19 +380,19 @@ export class DispatchService {
 
   // ---------------------------------------------------------------- 请求
 
-  createRequest(raw: unknown): RequestDto {
+  async createRequest(raw: unknown): Promise<RequestDto> {
     const input = asRecord(raw);
-    const id = this.tx(() => this.insertRequest(input).id);
+    const id = await this.writeTx(() => this.insertRequest(input).id);
     return this.getRequest(id);
   }
 
-  createRequestsBatch(raw: unknown): { count: number; requests: RequestDto[] } {
+  async createRequestsBatch(raw: unknown): Promise<{ count: number; requests: RequestDto[] }> {
     const input = asRecord(raw);
     const items = input.requests;
     if (!Array.isArray(items)) throw badRequest('请求体必须包含 requests 数组');
     if (items.length === 0) throw badRequest('requests 不能为空');
     if (items.length > 50_000) throw badRequest('单批最多创建 50000 个请求');
-    return this.tx(() => {
+    return this.writeTx(() => {
       const rows = items.map((item) => this.insertRequest(asRecord(item)));
       return { count: rows.length, requests: rows.map((r) => this.requestDto(r.id)) };
     });
@@ -354,9 +437,9 @@ export class DispatchService {
   }
 
   /** 调级：只更新本请求的需求行 + 闭包内作业的聚合优先级，成本 O(链长)。 */
-  setRequestPriority(requestId: string, rawPriority: unknown): RequestDto {
+  setRequestPriority(requestId: string, rawPriority: unknown): Promise<RequestDto> {
     const priority = parsePriority(rawPriority);
-    return this.tx(() => {
+    return this.writeTx(() => {
       const req = this.getRequestRowOr404(requestId);
       if (req.status !== 'active') {
         throw conflict(
@@ -386,8 +469,8 @@ export class DispatchService {
   }
 
   /** 撤回：删除本请求的需求贡献；共享作业的去留/优先级完全由剩余请求决定。 */
-  withdrawRequest(requestId: string): RequestDto {
-    return this.tx(() => {
+  withdrawRequest(requestId: string): Promise<RequestDto> {
+    return this.writeTx(() => {
       const req = this.getRequestRowOr404(requestId);
       if (req.status !== 'active') {
         throw conflict(
@@ -425,7 +508,7 @@ export class DispatchService {
 
   // ---------------------------------------------------------------- 领取 / 完成
 
-  claimNext(raw: unknown): ClaimDto | null {
+  async claimNext(raw: unknown): Promise<ClaimDto | null> {
     const input = asRecord(raw);
     const workerId = requireString(input.workerId, 'workerId', 100);
     let ttlMs = this.config.claimTtlMs;
@@ -435,7 +518,7 @@ export class DispatchService {
       ttlMs = Math.min(Math.max(Math.floor(n), 500), 60 * 60 * 1000);
     }
 
-    return this.tx(() => {
+    return this.writeTx(() => {
       const now = nowMs();
       this.expireDueClaims(now);
 
@@ -469,32 +552,29 @@ export class DispatchService {
     });
   }
 
-  completeClaim(claimId: string, rawWorkerId?: unknown): ClaimDto {
+  async completeClaim(claimId: string, rawWorkerId?: unknown): Promise<ClaimDto> {
     if (rawWorkerId !== undefined && rawWorkerId !== null) {
       requireString(rawWorkerId, 'workerId', 100);
     }
 
-    // 先在事务外做权威判定（本服务所有写操作同步串行，判定与后续事务之间不会插入其他请求）。
-    const peek = this.db.prepare('SELECT * FROM claims WHERE id=?').get(claimId) as ClaimRow | undefined;
-    if (!peek) throw notFound('claim', claimId);
-    const now = nowMs();
+    // 整个判定与状态变更在同一个 BEGIN IMMEDIATE 事务内完成：
+    // 多实例共用数据库时，判定（含到期检查）与写入之间不会插入其他进程的提交。
+    // 到期检查在获得写锁后才取时间——等待写锁期间跨过原期限的在途确认会被判为到期。
+    const outcome = await this.writeTx(() => {
+      const claim = this.db.prepare('SELECT * FROM claims WHERE id=?').get(claimId) as ClaimRow | undefined;
+      if (!claim) return { kind: 'missing' as const };
 
-    // 幂等：重复确认已完成回执直接返回当前状态（worker 重试安全）。
-    if (peek.status === 'done') return this.claimDto(claimId);
+      // 幂等：重复确认已完成回执直接返回当前状态（worker 重试安全）。
+      if (claim.status === 'done') return { kind: 'done' as const, dto: this.claimDto(claimId) };
 
-    // 到期判定以领取时写入的原 expires_at 为准，调级/撤回/重启都不会延长它。
-    if (peek.status === 'expired' || peek.expires_at <= now) {
-      // 关键：到期失效是一个独立提交的事务；随后抛出的 409 不能把 expired 标记一起回滚。
-      this.sweepExpired();
-      throw conflict(
-        'claim_expired',
-        `领取回执 ${claimId} 已超过原定期限并立即失效；作业 ${peek.job_id} 若仍有需求可由其他进程接手`,
-        { claimId, jobId: peek.job_id, expiresAt: toIso(peek.expires_at), serverTime: new Date(now).toISOString() },
-      );
-    }
+      const now = nowMs();
+      // 到期判定以领取时写入的原 expires_at 为准，调级/撤回/重启都不会延长它。
+      if (claim.status === 'expired' || claim.expires_at <= now) {
+        // 到期失效标记在同一事务内提交；事务返回后才抛 409，expired 不会被错误回滚。
+        this.expireDueClaims(now);
+        return { kind: 'expired' as const, claim };
+      }
 
-    return this.tx(() => {
-      const claim = this.db.prepare('SELECT * FROM claims WHERE id=?').get(claimId) as ClaimRow;
       this.db
         .prepare("UPDATE claims SET status='done', completed_at=? WHERE id=?")
         .run(now, claimId);
@@ -529,86 +609,111 @@ export class DispatchService {
           )
           .run(...ids);
       }
-      return this.claimDto(claimId);
+      return { kind: 'completed' as const, dto: this.claimDto(claimId) };
     });
+
+    if (outcome.kind === 'missing') throw notFound('claim', claimId);
+    if (outcome.kind === 'expired') {
+      const { claim } = outcome;
+      throw conflict(
+        'claim_expired',
+        `领取回执 ${claimId} 已超过原定期限并立即失效；作业 ${claim.job_id} 若仍有需求可由其他进程接手`,
+        {
+          claimId,
+          jobId: claim.job_id,
+          expiresAt: toIso(claim.expires_at),
+          serverTime: new Date().toISOString(),
+        },
+      );
+    }
+    return outcome.dto;
   }
 
   // ---------------------------------------------------------------- 查询
+  // 单条状态查询都在一个 deferred 只读事务内组装 DTO：
+  // 多次 SELECT 始终基于同一个已提交视图（WAL 快照），
+  // 且能立刻读到另一实例此前已确认的写入；持写锁期间读不阻塞。
 
   getJob(id: string): JobDto {
-    return this.jobDto(id);
+    return this.readTx(() => this.jobDto(id));
   }
 
   listJobs(query: { status?: unknown; limit?: unknown; offset?: unknown }): { items: JobDto[]; total: number } {
-    const status = query.status === undefined || query.status === '' ? null : String(query.status);
-    if (status !== null && status !== 'pending' && status !== 'done') {
-      throw badRequest("status 只能是 'pending' 或 'done'");
-    }
-    const limit = clampInt(query.limit, 50, 1, 500);
-    const offset = clampInt(query.offset, 0, 0, 1_000_000);
-    const where = status ? 'WHERE status=?' : '';
-    const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM jobs ${where}`).get(...(status ? [status] : [])) as { n: number }).n;
-    const rows = this.db
-      .prepare(`SELECT id FROM jobs ${where} ORDER BY seq ASC LIMIT ? OFFSET ?`)
-      .all(...(status ? [status, limit, offset] : [limit, offset])) as { id: string }[];
-    return { items: rows.map((r) => this.jobDto(r.id)), total };
+    return this.readTx(() => {
+      const status = query.status === undefined || query.status === '' ? null : String(query.status);
+      if (status !== null && status !== 'pending' && status !== 'done') {
+        throw badRequest("status 只能是 'pending' 或 'done'");
+      }
+      const limit = clampInt(query.limit, 50, 1, 500);
+      const offset = clampInt(query.offset, 0, 0, 1_000_000);
+      const where = status ? 'WHERE status=?' : '';
+      const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM jobs ${where}`).get(...(status ? [status] : [])) as { n: number }).n;
+      const rows = this.db
+        .prepare(`SELECT id FROM jobs ${where} ORDER BY seq ASC LIMIT ? OFFSET ?`)
+        .all(...(status ? [status, limit, offset] : [limit, offset])) as { id: string }[];
+      return { items: rows.map((r) => this.jobDto(r.id)), total };
+    });
   }
 
   getRequest(id: string): RequestDto {
-    return this.requestDto(id);
+    return this.readTx(() => this.requestDto(id));
   }
 
   listRequests(query: { status?: unknown; priority?: unknown; limit?: unknown; offset?: unknown }): {
     items: RequestDto[];
     total: number;
   } {
-    const clauses: string[] = [];
-    const params: unknown[] = [];
-    const status = query.status === undefined || query.status === '' ? null : String(query.status);
-    if (status) {
-      if (!['active', 'done', 'withdrawn'].includes(status)) throw badRequest("status 只能是 active/done/withdrawn");
-      clauses.push('status=?');
-      params.push(status);
-    }
-    if (query.priority !== undefined && query.priority !== '') {
-      const p = parsePriority(query.priority);
-      clauses.push('pri=?');
-      params.push(priOf(p));
-    }
-    const limit = clampInt(query.limit, 50, 1, 500);
-    const offset = clampInt(query.offset, 0, 0, 1_000_000);
-    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM requests ${where}`).get(...params) as { n: number }).n;
-    const rows = this.db
-      .prepare(`SELECT id FROM requests ${where} ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?`)
-      .all(...params, limit, offset) as { id: string }[];
-    return { items: rows.map((r) => this.requestDto(r.id)), total };
+    return this.readTx(() => {
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      const status = query.status === undefined || query.status === '' ? null : String(query.status);
+      if (status) {
+        if (!['active', 'done', 'withdrawn'].includes(status)) throw badRequest("status 只能是 active/done/withdrawn");
+        clauses.push('status=?');
+        params.push(status);
+      }
+      if (query.priority !== undefined && query.priority !== '') {
+        const p = parsePriority(query.priority);
+        clauses.push('pri=?');
+        params.push(priOf(p));
+      }
+      const limit = clampInt(query.limit, 50, 1, 500);
+      const offset = clampInt(query.offset, 0, 0, 1_000_000);
+      const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+      const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM requests ${where}`).get(...params) as { n: number }).n;
+      const rows = this.db
+        .prepare(`SELECT id FROM requests ${where} ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?`)
+        .all(...params, limit, offset) as { id: string }[];
+      return { items: rows.map((r) => this.requestDto(r.id)), total };
+    });
   }
 
   getClaim(id: string): ClaimDto {
-    return this.claimDto(id);
+    return this.readTx(() => this.claimDto(id));
   }
 
   listClaims(query: { jobId?: unknown; status?: unknown; limit?: unknown }): { items: ClaimDto[]; total: number } {
-    const clauses: string[] = [];
-    const params: unknown[] = [];
-    if (query.jobId) {
-      clauses.push('job_id=?');
-      params.push(String(query.jobId));
-    }
-    if (query.status) {
-      const s = String(query.status);
-      if (!['active', 'done', 'expired'].includes(s)) throw badRequest("status 只能是 active/done/expired");
-      clauses.push('status=?');
-      params.push(s);
-    }
-    const limit = clampInt(query.limit, 100, 1, 500);
-    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM claims ${where}`).get(...params) as { n: number }).n;
-    const rows = this.db
-      .prepare(`SELECT id FROM claims ${where} ORDER BY created_at DESC LIMIT ?`)
-      .all(...params, limit) as { id: string }[];
-    return { items: rows.map((r) => this.claimDto(r.id)), total };
+    return this.readTx(() => {
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (query.jobId) {
+        clauses.push('job_id=?');
+        params.push(String(query.jobId));
+      }
+      if (query.status) {
+        const s = String(query.status);
+        if (!['active', 'done', 'expired'].includes(s)) throw badRequest("status 只能是 active/done/expired");
+        clauses.push('status=?');
+        params.push(s);
+      }
+      const limit = clampInt(query.limit, 100, 1, 500);
+      const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+      const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM claims ${where}`).get(...params) as { n: number }).n;
+      const rows = this.db
+        .prepare(`SELECT id FROM claims ${where} ORDER BY created_at DESC LIMIT ?`)
+        .all(...params, limit) as { id: string }[];
+      return { items: rows.map((r) => this.claimDto(r.id)), total };
+    });
   }
 
   // ---------------------------------------------------------------- 内部 DTO/SQL 辅助
@@ -773,7 +878,8 @@ export class DispatchService {
          LEFT JOIN dispatch d ON d.job_id = c.job_id
          WHERE c.id = ?`,
       )
-      .get(id) as ClaimRow & { job_title: string; dispatch_pri: number | null };
+      .get(id) as (ClaimRow & { job_title: string; dispatch_pri: number | null }) | undefined;
+    if (!c) throw notFound('claim', id);
     const now = nowMs();
     return {
       claimId: c.id,
