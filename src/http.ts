@@ -1,6 +1,7 @@
 import { createServer as createNodeHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Config } from './config.js';
-import { ApiError } from './errors.js';
+import { ApiError, badRequest } from './errors.js';
+import { FaultInjector, parseFaultKind, type FaultKind } from './faults.js';
 import type { DispatchService } from './service.js';
 
 interface RouteContext {
@@ -16,6 +17,8 @@ interface Route {
   method: string;
   segments: string[];
   handler: Handler;
+  /** 该路由成功提交后可注入的“响应丢失”故障类型（仅 FAULT_INJECTION 开启时生效）。 */
+  fault?: FaultKind;
 }
 
 function json(res: ServerResponse, status: number, payload: unknown): void {
@@ -57,10 +60,10 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
   return JSON.parse(text);
 }
 
-function compileRoutes(service: DispatchService): Route[] {
+function compileRoutes(service: DispatchService, config: Config, faults: FaultInjector): Route[] {
   const routes: Route[] = [];
-  const add = (method: string, pattern: string, handler: Handler) => {
-    routes.push({ method, segments: pattern.split('/').filter(Boolean), handler });
+  const add = (method: string, pattern: string, handler: Handler, fault?: FaultKind) => {
+    routes.push({ method, segments: pattern.split('/').filter(Boolean), handler, fault });
   };
 
   add('GET', '/api/health', () => service.health());
@@ -69,6 +72,32 @@ function compileRoutes(service: DispatchService): Route[] {
     priority: query.get('priority') === 'normal' ? 'normal' : 'urgent',
     plan: service.queryPlan(query.get('priority') === 'normal' ? 'normal' : 'urgent'),
   }));
+
+  // 响应丢失故障注入控制（仅 FAULT_INJECTION=1 的验证服务挂载）。
+  if (config.faultInjection) {
+    add('GET', '/api/debug/faults', () => faults.status(true));
+    add('POST', '/api/debug/faults/reset', () => {
+      faults.reset();
+      return { reset: true, faults: faults.status(true) };
+    });
+    add('POST', '/api/debug/faults', ({ body }) => {
+      const input = asRecord(body);
+      const names: unknown[] = Array.isArray(input.arm)
+        ? (input.arm as unknown[])
+        : input.fault !== undefined
+          ? [input.fault]
+          : [];
+      if (names.length === 0) throw badRequest('请求体需包含 arm: string[] 或 fault: string');
+      const times = input.times;
+      const armed: Record<string, number> = {};
+      for (const name of names) {
+        const kind = parseFaultKind(name);
+        if (!kind) throw badRequest(`未知故障类型: ${String(name)}（支持 claim-next-drop / complete-drop）`);
+        armed[kind] = faults.arm(kind, times ?? 1);
+      }
+      return { armed, faults: faults.status(true) };
+    });
+  }
 
   add('POST', '/api/jobs', ({ body }) => ({ job: service.registerJob(body) }));
   add('POST', '/api/jobs/batch', ({ body }) => service.registerJobsBatch(body));
@@ -91,16 +120,30 @@ function compileRoutes(service: DispatchService): Route[] {
     request: service.withdrawRequest(params.id),
   }));
 
-  add('POST', '/api/claims/next', ({ body }) => ({ claim: service.claimNext(body) }));
+  // 注意：/api/claims/by-key 是字面量段，必须排在 /api/claims/:id 之前。
+  add('GET', '/api/claims/by-key', ({ query }) => ({
+    claim: service.getClaimByKey(query.get('claimKey')),
+  }));
+  add('POST', '/api/claims/next', ({ body }) => {
+    const result = service.claimNext(body);
+    return { claim: result.claim, replayed: result.replayed };
+  }, 'claim-next-drop');
   add('GET', '/api/claims', ({ query }) => service.listClaims({
     jobId: query.get('jobId'), status: query.get('status'), limit: query.get('limit'),
   }));
   add('GET', '/api/claims/:id', ({ params }) => ({ claim: service.getClaim(params.id) }));
   add('POST', '/api/claims/:id/complete', ({ params, body }) => ({
     claim: service.completeClaim(params.id, (body as Record<string, unknown> | null)?.workerId),
-  }));
+  }), 'complete-drop');
 
   return routes;
+}
+
+function asRecord(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw badRequest('请求体必须是 JSON 对象');
+  }
+  return raw as Record<string, unknown>;
 }
 
 function matchRoute(routes: Route[], method: string, pathname: string): { route: Route; params: Record<string, string> } | null {
@@ -124,8 +167,8 @@ function matchRoute(routes: Route[], method: string, pathname: string): { route:
   return null;
 }
 
-export function createHttpServer(service: DispatchService, config: Config) {
-  const routes = compileRoutes(service);
+export function createHttpServer(service: DispatchService, config: Config, faults: FaultInjector = new FaultInjector()) {
+  const routes = compileRoutes(service, config, faults);
   return createNodeHttpServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
 
@@ -155,6 +198,26 @@ export function createHttpServer(service: DispatchService, config: Config) {
           body,
           service,
         });
+
+        // 故障注入点：业务处理（含 SQLite 提交）已完成，这里只丢 HTTP 响应。
+        // 强制销毁 socket，客户端表现为连接重置/抓取失败，与真实“响应丢失”一致。
+        if (config.faultInjection && matched.route.fault && faults.consume(matched.route.fault)) {
+          console.log(
+            `[fault] 已提交但丢弃响应: ${req.method} ${url.pathname}（类型=${matched.route.fault}）→ 强制断开连接`,
+          );
+          try {
+            req.socket.destroy();
+          } catch {
+            /* ignore */
+          }
+          try {
+            res.destroy();
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+
         json(res, 200, result ?? { ok: true });
       } catch (err) {
         const { status, body: payload } = errorPayload(err);

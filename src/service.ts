@@ -31,6 +31,7 @@ interface ClaimRow {
   id: string;
   job_id: string;
   worker_id: string;
+  claim_key: string | null;
   status: ClaimStatus;
   created_at: number;
   expires_at: number;
@@ -88,6 +89,12 @@ export interface ClaimDto {
   jobTitle?: string;
   /** 该作业当前派工优先级（领取时刻的优先级以服务端日志/请求响应为准）。 */
   priority?: Priority;
+}
+
+/** claims/next 的结果：replayed=true 表示按 claimKey 幂等回放了既有回执，未新占作业。 */
+export interface ClaimNextResult {
+  claim: ClaimDto | null;
+  replayed: boolean;
 }
 
 export interface StatsDto {
@@ -425,7 +432,15 @@ export class DispatchService {
 
   // ---------------------------------------------------------------- 领取 / 完成
 
-  claimNext(raw: unknown): ClaimDto | null {
+  /**
+   * 领取下一项（worker 核心接口）。
+   *
+   * 可选 claimKey 是 worker 为“一次领取意图”生成的幂等键，并在发请求前持久化到
+   * worker 本地状态文件。若领取响应丢失后同一 worker 用同一 key 迟到重试：
+   * 命中既有回执时直接回放（返回原 claimId / jobId / 原 expiresAt），
+   * 不选新作业、不插新回执、不二次占用——“迟到的领取重试不能额外占用作业”。
+   */
+  claimNext(raw: unknown): ClaimNextResult {
     const input = asRecord(raw);
     const workerId = requireString(input.workerId, 'workerId', 100);
     let ttlMs = this.config.claimTtlMs;
@@ -434,10 +449,21 @@ export class DispatchService {
       if (!Number.isFinite(n) || n <= 0) throw badRequest('ttlMs 必须是正整数（毫秒）');
       ttlMs = Math.min(Math.max(Math.floor(n), 500), 60 * 60 * 1000);
     }
+    const claimKey = parseClaimKey(input.claimKey);
 
     return this.tx(() => {
       const now = nowMs();
       this.expireDueClaims(now);
+
+      // 幂等回放：同一领取键已产生过回执（无论 active/done/expired），原样返回。
+      if (claimKey) {
+        const existing = this.db
+          .prepare('SELECT * FROM claims WHERE claim_key=?')
+          .get(claimKey) as ClaimRow | undefined;
+        if (existing) {
+          return { claim: this.claimDto(existing.id), replayed: true };
+        }
+      }
 
       // 索引化选择：先在 (ready=1, claimed=0, pri=1) 上按 seq 取第一条，
       // 没有可领紧急作业再取普通作业。LIMIT 1 + 索引顺序，绝不遍历两万条噪声。
@@ -446,7 +472,7 @@ export class DispatchService {
           .prepare('SELECT job_id FROM dispatch WHERE ready=1 AND claimed=0 AND pri=? ORDER BY seq ASC LIMIT 1')
           .get(pri) as { job_id: string } | undefined;
       const candidate = pick(1) ?? pick(0);
-      if (!candidate) return null;
+      if (!candidate) return { claim: null, replayed: false };
 
       const jobId = candidate.job_id;
       const claimId = newId('clm');
@@ -454,19 +480,28 @@ export class DispatchService {
       try {
         this.db
           .prepare(
-            `INSERT INTO claims(id, job_id, worker_id, status, created_at, expires_at)
-             VALUES (?, ?, ?, 'active', ?, ?)`,
+            `INSERT INTO claims(id, job_id, worker_id, claim_key, status, created_at, expires_at)
+             VALUES (?, ?, ?, ?, 'active', ?, ?)`,
           )
-          .run(claimId, jobId, workerId, now, expiresAt);
+          .run(claimId, jobId, workerId, claimKey ?? null, now, expiresAt);
       } catch (err) {
-        // uq_claims_active_job 部分唯一索引是最后一道防线。
+        // uq_claims_active_job / uq_claims_claim_key 是最后防线。
         throw conflict('job_already_claimed', `作业 ${jobId} 已存在有效领取，请重新领取下一项`, {
           reason: (err as Error).message,
         });
       }
       this.db.prepare('UPDATE dispatch SET claimed=1 WHERE job_id=?').run(jobId);
-      return this.claimDto(claimId);
+      return { claim: this.claimDto(claimId), replayed: false };
     });
+  }
+
+  /** 按领取幂等键查回执（响应丢失后 worker 也可纯查询查清结果）。 */
+  getClaimByKey(rawKey: unknown): ClaimDto | null {
+    const claimKey = parseClaimKey(rawKey);
+    const row = this.db.prepare('SELECT id FROM claims WHERE claim_key=?').get(claimKey) as
+      | { id: string }
+      | undefined;
+    return row ? this.claimDto(row.id) : null;
   }
 
   completeClaim(claimId: string, rawWorkerId?: unknown): ClaimDto {
@@ -793,6 +828,17 @@ export class DispatchService {
 
 function placeholders(n: number): string {
   return Array.from({ length: n }, () => '?').join(',');
+}
+
+const CLAIM_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:_-]{0,63}$/;
+
+/** 校验可选的领取幂等键；未提供返回 undefined，非法返回 400。 */
+function parseClaimKey(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string' || !CLAIM_KEY_PATTERN.test(value.trim())) {
+    throw badRequest('claimKey 只能包含字母、数字、:、_、-，长度 1..64');
+  }
+  return value.trim();
 }
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {

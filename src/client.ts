@@ -99,8 +99,17 @@ export class DispatchClient {
     return this.request('POST', `/api/requests/${encodeURIComponent(id)}/withdraw`);
   }
 
-  claimNext(input: { workerId: string; ttlMs?: number }): Promise<{ claim: ClaimDto | null }> {
+  claimNext(input: {
+    workerId: string;
+    ttlMs?: number;
+    /** 领取意图幂等键：响应丢失后用同一 key 重试，服务端回放原回执。 */
+    claimKey?: string;
+  }): Promise<{ claim: ClaimDto | null; replayed?: boolean }> {
     return this.request('POST', '/api/claims/next', input);
+  }
+
+  getClaimByKey(claimKey: string): Promise<{ claim: ClaimDto | null }> {
+    return this.request('GET', `/api/claims/by-key?claimKey=${encodeURIComponent(claimKey)}`);
   }
 
   getClaim(id: string): Promise<{ claim: ClaimDto }> {
@@ -117,6 +126,23 @@ export class DispatchClient {
 
   queryPlan(priority: 'normal' | 'urgent'): Promise<{ priority: string; plan: { id: number; parent: number; notused: number; detail: string }[] }> {
     return this.request('GET', `/api/debug/query-plan?priority=${priority}`);
+  }
+
+  // ---------------------------------------------------------- 故障注入（验证用）
+
+  faultsStatus(): Promise<{ enabled: boolean; armed: Record<'claim-next-drop' | 'complete-drop', number> }> {
+    return this.request('GET', '/api/debug/faults');
+  }
+
+  faultsArm(spec: { arm?: string[]; fault?: string; times?: number }): Promise<{
+    armed: Record<string, number>;
+    faults: { enabled: boolean; armed: Record<string, number> };
+  }> {
+    return this.request('POST', '/api/debug/faults', spec);
+  }
+
+  faultsReset(): Promise<{ reset: boolean; faults: unknown }> {
+    return this.request('POST', '/api/debug/faults/reset');
   }
 
   /** 轮询直到断言成立或超时；用于验证脚本与样例。 */

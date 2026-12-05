@@ -51,10 +51,13 @@ CREATE INDEX IF NOT EXISTS idx_demand_job_pri   ON demand(job_id, pri);
 -- 领取回执。claim id 即回执凭证（随机不可猜）。
 -- 部分唯一索引保证“同一作业同时最多一个有效领取”（status='active'）。
 -- 到期不删除行，而是把 status 置为 expired：原回执立即失效且审计可查。
+-- claim_key 是 worker 为一次领取意图生成的幂等键：领取响应丢失后，
+-- 同一 worker 用同一 key 重试只会回放原回执，不会额外占用作业。
 CREATE TABLE IF NOT EXISTS claims (
   id           TEXT PRIMARY KEY,
   job_id       TEXT NOT NULL REFERENCES jobs(id),
   worker_id    TEXT NOT NULL,
+  claim_key    TEXT,
   status       TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','done','expired')),
   created_at   INTEGER NOT NULL,
   expires_at   INTEGER NOT NULL,
@@ -63,6 +66,7 @@ CREATE TABLE IF NOT EXISTS claims (
 CREATE INDEX IF NOT EXISTS idx_claims_job             ON claims(job_id);
 CREATE INDEX IF NOT EXISTS idx_claims_status_expires  ON claims(status, expires_at);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_claims_active_job ON claims(job_id) WHERE status = 'active';
+-- 注：uq_claims_claim_key 在 openDb() 的列迁移之后创建（兼容旧库 ALTER 加列）。
 
 -- 派工队列物化视图（由服务层在同一事务内维护，启动时全量对账重建）。
 -- 领取下一项的查询只走 idx_dispatch_pick 的索引范围 + LIMIT 1，
@@ -89,7 +93,20 @@ export function openDb(dbPath: string): Db {
   db.pragma('foreign_keys = ON');
   db.pragma('busy_timeout = 5000');
   db.exec(SCHEMA_SQL);
+  migrateClaimsClaimKey(db);
+  db.exec(
+    `CREATE UNIQUE INDEX IF NOT EXISTS uq_claims_claim_key
+     ON claims(claim_key) WHERE claim_key IS NOT NULL;`,
+  );
   return db;
+}
+
+/** 旧版库没有 claims.claim_key 列时就地补列（幂等），供领取响应丢失后的幂等回放。 */
+function migrateClaimsClaimKey(db: Db): void {
+  const cols = db.prepare('PRAGMA table_info(claims)').all() as { name: string }[];
+  if (!cols.some((c) => c.name === 'claim_key')) {
+    db.exec('ALTER TABLE claims ADD COLUMN claim_key TEXT');
+  }
 }
 
 /** 以只读方式打开同一数据库（验证脚本用于 EXPLAIN QUERY PLAN 取证）。 */

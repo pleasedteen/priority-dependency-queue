@@ -25,6 +25,7 @@ const LOADER_URL = pathToFileURL(resolve(ROOT, 'node_modules/tsx/dist/loader.mjs
 
 mkdirSync(SAMPLE_DIR, { recursive: true });
 for (const suffix of ['', '-wal', '-shm']) rmSync(DB_PATH + suffix, { force: true });
+rmSync(resolve(SAMPLE_DIR, 'worker-state'), { recursive: true, force: true });
 
 const children: ChildProcess[] = [];
 let stopped = false;
@@ -116,6 +117,7 @@ async function main(): Promise<void> {
   const workers = [1, 2, 3].map((i) =>
     launch('src/worker.ts', {
       SERVER_URL: url, WORKER_ID: `sample-worker-${i}`,
+      WORKER_STATE_DIR: resolve(SAMPLE_DIR, 'worker-state', `w${i}`),
       POLL_INTERVAL_MS: '90', WORK_MS: '260', CLAIM_TTL_MS: '15000',
     }, `[worker-${i}] `),
   );

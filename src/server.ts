@@ -18,6 +18,9 @@ const server = createHttpServer(service, config);
 server.listen(config.port, config.host, () => {
   console.log(`[server] 地图发布派工服务已启动: http://${config.host}:${config.port}`);
   console.log(`[server] 默认领取期限 CLAIM_TTL_MS=${config.claimTtlMs}，到期清扫间隔 ${config.sweepIntervalMs}ms`);
+  if (config.faultInjection) {
+    console.log('[server] 故障注入已开启（FAULT_INJECTION=1）：POST /api/debug/faults 可武装响应丢失');
+  }
 });
 
 const sweeper = setInterval(() => {

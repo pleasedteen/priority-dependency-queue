@@ -10,8 +10,10 @@
   "scripts": {
     "start": "tsx src/server.ts",
     "worker": "tsx src/worker.ts",
-    "verify": "tsx scripts/verify.ts",
-    "test": "tsx scripts/verify.ts",
+    "verify": "tsx scripts/verify.ts && tsx scripts/recovery-verify.ts",
+    "verify:core": "tsx scripts/verify.ts",
+    "verify:recovery": "tsx scripts/recovery-verify.ts",
+    "test": "npm run verify",
     "sample": "tsx scripts/sample.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },

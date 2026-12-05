@@ -216,6 +216,8 @@ function spawnWorker(id: string, port: number, extraEnv: NodeJS.ProcessEnv = {})
     env: {
       SERVER_URL: `http://127.0.0.1:${port}`,
       WORKER_ID: id,
+      // 每个验证运行/每个 worker 身份独立状态目录，避免跨库残留恢复记录互相干扰。
+      WORKER_STATE_DIR: resolve(RUN_DIR, 'worker-state', id),
       POLL_INTERVAL_MS: '70',
       WORK_MS: '120',
       CLAIM_TTL_MS: '30000',
